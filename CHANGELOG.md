@@ -2,6 +2,10 @@
 
 What changed in each release of Fortino. Each section is also the release's notes on GitHub and in the app's update window.
 
+## 0.8.5
+
+- **EMS troubleshooting.** At the debug log level, the service log shows the endpoint ID sent to the EMS and to the gateway, every EMS reply, the compliance rules received with each rule's result, and the registration's tags after each check-in.
+
 ## 0.8.4
 
 - **EMS testing.** A `UID` debug EMS parameter on a profile now sets the endpoint ID that profile presents. If the EMS registration was made under a different ID, Fortino neither uses it nor registers over it: EMS Setup offers **Remove Registration…** or setting the ID back, and `fortino ems-deregister` removes a registration while profiles still use the server.
