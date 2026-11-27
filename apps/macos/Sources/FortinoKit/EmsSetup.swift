@@ -106,6 +106,22 @@ public extension EmsSetupInput {
         steps.first { $0.state == .todo || $0.state == .blocked }
     }
 
+    /// Whether EMS Setup offers removing Fortino's own registration with this EMS (the EMS
+    /// deletes the device record; approval, key and profile stay), and when it can't now, why.
+    /// Not for a registration FortiClient's agent holds: that one isn't Fortino's to remove.
+    var removeRegistration: (offered: Bool, unavailable: String?) {
+        guard let s = status?.state, ["registered", "stale", "quarantined", "other-uid"].contains(s) else {
+            return (false, nil)
+        }
+        if s == "quarantined" {
+            return (true, "The EMS doesn't let a quarantined Mac deregister; your IT administrator can release or delete it.")
+        }
+        if connected {
+            return (true, "Disconnect first: while the VPN is up, Fortino would register again at the next check-in.")
+        }
+        return (true, nil)
+    }
+
     /// Debug only: says the steps describe a debug endpoint UID, not this Mac's own.
     var debugNote: String? {
         status?.debugUid == true

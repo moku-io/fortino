@@ -381,6 +381,14 @@ impl Conn {
                 let ems = s.ems.as_ref().ok_or_else(|| {
                     ProtoError::new(ErrorCode::UnsupportedPolicy, "EMS enrollment unavailable")
                 })?;
+                // While a tunnel for this EMS is up, its check-ins would register this Mac again
+                // as soon as the EMS reports it gone.
+                if s.ems_active(&server) {
+                    return Err(ProtoError::new(
+                        ErrorCode::Busy,
+                        "Disconnect first: a connection using this EMS is active.",
+                    ));
+                }
                 let status = ems.deregister(&server).await.map_err(|e| match e {
                     // Here a refusal is the EMS keeping the record, not refusing a registration.
                     fortino_ems::Error::Refused(reason) => ProtoError::new(

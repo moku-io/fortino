@@ -111,6 +111,17 @@ struct EmsSetupWindow: View {
         HStack {
             Button("Copy Details for IT") { copyDetails(input, profile: profile) }
                 .help("Copies each step's state, so you can send it to your IT administrator")
+            if input.removeRegistration.offered {
+                // In the other-uid roadblock the same action is already the first way out.
+                if input.status?.state != "other-uid" {
+                    let unavailable = removeUnavailable(input, server)
+                    Button(EmsAction.removeRegistration.title) {
+                        perform(.removeRegistration, profile: profile, server: server)
+                    }
+                    .disabled(unavailable != nil)
+                    .help(unavailable ?? "Asks the EMS to delete this Mac's device record. The permission on this Mac, the connection key and this profile stay.")
+                }
+            }
             Spacer()
             Button("Check Again") { refresh() }
         }
@@ -169,11 +180,14 @@ struct EmsSetupWindow: View {
             model.select(profile.id)
             openWindow(id: "profiles")
         case .removeRegistration:
-            guard confirmRemoveRegistration(server) else { return }
+            let earlierUid = model.emsStatus[server.display]?.state == "other-uid"
+            guard confirmRemoveRegistration(server, earlierUid: earlierUid) else { return }
             run {
                 switch try await model.deregisterEms(server) {
                 case "deregistered":
-                    return "Removed: the EMS deleted the earlier device record. Next: register this Mac."
+                    return earlierUid
+                        ? "Removed: the EMS deleted the earlier device record. Next: register this Mac."
+                        : "Removed: the EMS deleted this Mac's device record. Register again now, or Fortino registers when you connect."
                 case "none":
                     return "Fortino has no registration with this EMS any more."
                 case "approval-required":
@@ -215,12 +229,23 @@ struct EmsSetupWindow: View {
         }
     }
 
+    /// Why Remove Registration can't run now: the shared reasons, plus another profile with this
+    /// EMS being connected (its check-ins would register again).
+    private func removeUnavailable(_ input: EmsSetupInput, _ server: EmsServer) -> String? {
+        if let why = input.removeRegistration.unavailable { return why }
+        let active = model.state != .idle
+            && model.profiles.first(where: { $0.id == model.status?.profileId })?.spec.endpoint.ems == server
+        return active ? "Disconnect first: while the VPN is up, Fortino would register again at the next check-in." : nil
+    }
+
     /// Asks before the EMS deletes the device record: IT sees it go, and it can't be undone
     /// from here.
-    private func confirmRemoveRegistration(_ server: EmsServer) -> Bool {
+    private func confirmRemoveRegistration(_ server: EmsServer, earlierUid: Bool) -> Bool {
         let alert = NSAlert()
         alert.messageText = "Remove this Mac's registration from the EMS?"
-        alert.informativeText = "Fortino asks \(server.display) to delete the device record it made under the earlier UID. Your IT administrator sees it go, with its compliance tags. The permission on this Mac, the connection key and this profile stay; registering again creates a record under the UID this profile presents now."
+        alert.informativeText = earlierUid
+            ? "Fortino asks \(server.display) to delete the device record it made under the earlier UID. Your IT administrator sees it go, with its compliance tags. The permission on this Mac, the connection key and this profile stay; registering again creates a record under the UID this profile presents now."
+            : "Fortino asks \(server.display) to delete this Mac's device record. Your IT administrator sees it go, with its compliance tags. The permission on this Mac, the connection key and this profile stay; Fortino registers again when you click Register Now or connect, which creates a new record."
         alert.addButton(withTitle: "Remove Registration")
         alert.addButton(withTitle: "Cancel")
         return alert.runModal() == .alertFirstButtonReturn

@@ -66,6 +66,14 @@ do {
     check(otherUid(madeUnderDebug: true, presentsDebug: false).roadblock?.fixes.last?.title == "Set the debug UID back", "made under a debug UID: put it back")
     check(other.steps[3].state == .waiting, "no compliance before a usable registration")
     check(other.debugNote != nil && input("registered").debugNote == nil, "debug note only with a debug UID")
+    // Removing Fortino's own registration: offered when there is one, never for FortiClient's.
+    check(input("registered").removeRegistration == (true, nil), "registered: remove offered")
+    check(input("stale").removeRegistration.offered, "stale: remove offered")
+    check(input("registered", connected: true).removeRegistration.unavailable != nil, "connected: disconnect first")
+    check(input("quarantined").removeRegistration.offered && input("quarantined").removeRegistration.unavailable != nil, "quarantined: shown, unavailable")
+    for s in ["managed-by-forticlient", "held-by-forticlient", "not-registered", "unconfigured"] {
+        check(!input(s).removeRegistration.offered, "\(s): nothing of Fortino's to remove")
+    }
     check(input("registered", rules: true, ka: 1).roadblock == nil, "all set")
     check(states(input("registered", rules: true, ka: 1)) == [.done, .done, .done, .done, .waiting], "registered with rules")
     check(input("registered", rules: false, ka: 1).steps[3].state == .warning, "no rules after check-in")

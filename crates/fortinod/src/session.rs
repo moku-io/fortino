@@ -381,6 +381,19 @@ impl Session {
         Ok(servers.iter().map(fortino_ems::store::server_key).collect())
     }
 
+    /// Whether the active attempt, if any, is for a profile that names `server`.
+    pub fn ems_active(&self, server: &fortino_config::EmsServer) -> bool {
+        let key = fortino_ems::store::server_key(server);
+        lock(&self.inner).active.as_ref().is_some_and(|a| {
+            a.profile
+                .spec
+                .endpoint
+                .ems
+                .as_ref()
+                .is_some_and(|e| fortino_ems::store::server_key(e) == key)
+        })
+    }
+
     /// Debug only: the SYSINFO overrides for a registration with `server` made outside a
     /// connection, taken from `owner`'s profiles that name it. Empty unless those profiles
     /// agree on one map; when they disagree none is applied, with a warning.
