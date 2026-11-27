@@ -2,6 +2,10 @@
 
 What changed in each release of Fortino. Each section is also the release's notes on GitHub and in the app's update window.
 
+## 0.8.7
+
+- **EMS troubleshooting.** At the debug log level, each EMS request shows the address and hardware address actually reported, and the address that reached the EMS; the EMS's registration status is shown in full.
+
 ## 0.8.6
 
 - **Remove an EMS registration.** EMS Setup has a **Remove Registration…** button: the EMS deletes this Mac's device record, while the permission, the connection key and the profile stay. Register again with **Register Now** or by connecting. It is unavailable while the Mac is quarantined or connected through that EMS.
