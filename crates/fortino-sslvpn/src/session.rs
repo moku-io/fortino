@@ -141,7 +141,10 @@ fn uid_for_gateway(cfg: &WorkerConfig, wanted: bool) -> Option<String> {
         tracing::warn!("endpoint UID is not a UUID; not sent to the gateway");
         return None;
     }
-    tracing::debug!("tunnel request carries the endpoint UID (/remote/info 0x80)");
+    tracing::debug!(
+        uid,
+        "tunnel request carries the endpoint UID (/remote/info 0x80)"
+    );
     Some(uid.to_owned())
 }
 
@@ -182,6 +185,14 @@ async fn attempt(w: &NativeWorker, cfg: &WorkerConfig, ctx: &mut Ctx) -> Result<
     }
     if info.wants_ems_sn() {
         identity.ems = registered;
+        match &identity.ems {
+            Some(e) => tracing::debug!(
+                ems_serial = %e.serial,
+                tenant = %e.tenant,
+                "requests carry the EMS serial and tenant (/remote/info 0x100)"
+            ),
+            None => tracing::debug!("gateway asks for an EMS serial, and this attempt has none"),
+        }
     }
     let ems_required = info.wants_ems_sn() && identity.ems.is_none();
 

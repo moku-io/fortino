@@ -820,8 +820,27 @@ impl Ctx {
         let mut agent = self.agent().await?;
         agent.compat.install_uid = install_uid.map(str::to_owned);
         let conn = self.connection()?;
+        tracing::debug!(
+            ems = %self.server,
+            uid = %agent.uid,
+            uid_source = agent.uid_source(&agent.uid, None),
+            device_uid = %agent.device_uid,
+            register_allowed = self.server_settings.register,
+            "EMS step for this attempt"
+        );
         if let Some(fc) = self.forticlient_state().await {
-            if self.forticlient_on_this_ems(&agent, &conn, &fc).await? {
+            let on_this_ems = self.forticlient_on_this_ems(&agent, &conn, &fc).await?;
+            tracing::debug!(
+                ems = %self.server,
+                running = fc.running,
+                forticlient_uid = ?fc.uid.as_ref().map(Uid::as_str),
+                forticlient_ems_serial = ?fc.serial.as_ref().map(|s| s.as_str()),
+                forticlient_addresses = ?fc.addresses,
+                same_uid = fc.uid.as_ref() == Some(&agent.uid),
+                on_this_ems,
+                "FortiClient's EMS agent on this Mac"
+            );
+            if on_this_ems {
                 // The EMS keeps one registration per Mac: a registration under another UID
                 // ends FortiClient's (observed: its next keepalive is discontinued and it
                 // registers again, ending ours). Leave this EMS to FortiClient.
@@ -852,7 +871,14 @@ impl Ctx {
                 }
             }
         }
-        if agent.other_uid_registration(&conn)?.is_some() {
+        if let Some(r) = agent.other_uid_registration(&conn)? {
+            tracing::debug!(
+                ems = %self.server,
+                registered_as = %r.presented_uid(agent.device_uid.as_str()),
+                ems_uid = %r.uid,
+                presented_now = %agent.uid,
+                "EMS registration made under another UID"
+            );
             tracing::warn!(
                 ems = %self.server,
                 "Fortino is registered with this EMS under another endpoint UID than this attempt presents (debug UID); it neither uses nor replaces that registration"
@@ -872,10 +898,28 @@ impl Ctx {
         }
         // The gateway gets the UID the EMS knows this device by: the registration's, which
         // the EMS may have assigned (NEW_GUID), so tags and the tunnel address line up.
-        let gateway_uid = agent
-            .registration(&conn)?
+        let reg = agent.registration(&conn)?;
+        let gateway_uid = reg
+            .as_ref()
             .and_then(|r| Uid::parse(&r.uid).ok())
             .unwrap_or_else(|| agent.uid.clone());
+        if let Some(r) = &reg {
+            tracing::debug!(
+                ems = %self.server,
+                gateway_uid = %gateway_uid,
+                uid_source = agent.uid_source(&gateway_uid, Some(r)),
+                ems_serial = %r.serial,
+                tenant = ?r.tenant,
+                vdom = %r.vdom,
+                registered_at = r.registered_at,
+                last_keepalive = ?r.last_keepalive,
+                tags = %r.tags,
+                rules_stored = r.host_rules.content.is_some(),
+                rules_sent = %r.rules_sent,
+                quarantined = r.quarantined,
+                "EMS registration used for this attempt"
+            );
+        }
         Ok((
             Prepared::Agent(
                 agent

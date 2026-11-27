@@ -92,16 +92,53 @@ fn log_sysinfo(request: &str, sysinfo: &SysInfo) {
         .map(|(k, v)| format!("{k}={v:?}"))
         .collect::<Vec<_>>()
         .join(" ");
-    tracing::debug!(request, sysinfo = %text, "EMS SYSINFO sent");
+    // Not `sysinfo=`: the log redactor hides the value of that key, which in EMS messages can
+    // carry the connection key. This text never does.
+    tracing::debug!(request, values = %text, "EMS SYSINFO sent");
 }
 
-fn received(slot: &mut Received, pushed: Option<&(String, String)>, compressed: bool) {
+/// Longest reply value shown by [`log_reply`].
+const REPLY_VALUE_LOGGED: usize = 64;
+
+/// Whether [`log_reply`] may show a reply field's value: short values of fields that are not
+/// pushed objects, certificates or credentials. The others show their length only.
+fn shown_reply_value(key: &str, value: &str) -> bool {
+    const HIDDEN: &[&str] = &["TOKEN", "PASS", "SECRET", "KEY", "CERT", "SIG"];
+    value.len() <= REPLY_VALUE_LOGGED
+        && !key.starts_with('Z')
+        && !matches!(key, "ONNET" | "OFFCONF")
+        && !HIDDEN.iter().any(|h| key.contains(h))
+}
+
+/// Logs, at debug level, every field of an EMS reply: its value when [`shown_reply_value`]
+/// allows, else its length. Shows what the EMS sent back (status, tags, intervals, which
+/// profile objects), and what it left out.
+fn log_reply(request: &str, reply: &Reply) {
+    if !tracing::enabled!(tracing::Level::DEBUG) {
+        return;
+    }
+    let text = reply
+        .fields
+        .iter()
+        .map(|(k, v)| {
+            if shown_reply_value(k, v) {
+                format!("{k}={v:?}")
+            } else {
+                format!("{k}=<{} bytes>", v.len())
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    tracing::debug!(request, reply = %reply.kind, fields = %text, "EMS reply");
+}
+
+fn received(name: &str, slot: &mut Received, pushed: Option<&(String, String)>, compressed: bool) {
     let Some((data, sum)) = pushed else { return };
     let content = if compressed {
         match blob::decode(data, blob::DEFAULT_MAX_INFLATED) {
             Ok(b) => String::from_utf8_lossy(&b).into_owned(),
             Err(e) => {
-                tracing::warn!(error = %e, "EMS sent an unreadable profile object");
+                tracing::warn!(object = name, error = %e, "EMS sent an unreadable profile object");
                 return;
             }
         }
@@ -109,16 +146,23 @@ fn received(slot: &mut Received, pushed: Option<&(String, String)>, compressed: 
         // UNVERIFIED: whether ONNET/OFFCONF are compressed like the Z fields.
         data.clone()
     };
+    tracing::debug!(
+        object = name,
+        checksum = %sum,
+        previous_checksum = %slot.checksum,
+        bytes = content.len(),
+        "EMS pushed a profile object"
+    );
     slot.content = Some(content);
     slot.checksum = sum.clone();
 }
 
 fn apply_pushed(reg: &mut Registration, p: &Pushed) {
-    received(&mut reg.conf, p.conf.as_ref(), true);
-    received(&mut reg.host_rules, p.host_rules.as_ref(), true);
-    received(&mut reg.server_list, p.server_list.as_ref(), true);
-    received(&mut reg.on_net, p.on_net.as_ref(), false);
-    received(&mut reg.off_net, p.off_net.as_ref(), false);
+    received("ZCONF", &mut reg.conf, p.conf.as_ref(), true);
+    received("ZHVR", &mut reg.host_rules, p.host_rules.as_ref(), true);
+    received("ZFGTIP", &mut reg.server_list, p.server_list.as_ref(), true);
+    received("ONNET", &mut reg.on_net, p.on_net.as_ref(), false);
+    received("OFFCONF", &mut reg.off_net, p.off_net.as_ref(), false);
 }
 
 impl Agent {
@@ -156,6 +200,42 @@ impl Agent {
         Uid::parse(&reg.uid).map_err(|_| Error::Store("stored endpoint UID is invalid".into()))
     }
 
+    /// Where `uid` comes from, for the debug log: this device's own UID, a debug override, or
+    /// one the EMS assigned at registration (`NEW_GUID`).
+    pub fn uid_source(&self, uid: &Uid, reg: Option<&Registration>) -> &'static str {
+        if reg.is_some_and(|r| r.uid != r.presented_uid(self.device_uid.as_str())) {
+            "ems-assigned"
+        } else if *uid == self.device_uid {
+            "device"
+        } else {
+            "debug"
+        }
+    }
+
+    /// Logs, at debug level, the identity a request presents in its header: the endpoint UID
+    /// (`FCTUID`) and where it comes from, the EMS serial and VDOM it names, and the address
+    /// reported for this Mac.
+    fn log_request(&self, request: &str, uid: &Uid, reg: Option<&Registration>) {
+        if !tracing::enabled!(tracing::Level::DEBUG) {
+            return;
+        }
+        let (ip, mac) = self.address(Ipv4Addr::UNSPECIFIED);
+        tracing::debug!(
+            request,
+            uid = %uid,
+            uid_source = self.uid_source(uid, reg),
+            device_uid = %self.device_uid,
+            ems_serial = reg.map_or("none", |r| r.serial.as_str()),
+            vdom = reg.map_or("default", |r| r.vdom.as_str()),
+            quarantined = reg.is_some_and(|r| r.quarantined),
+            ip = %ip,
+            mac = %mac,
+            version = %self.compat.version,
+            caps = self.compat.caps,
+            "EMS request"
+        );
+    }
+
     /// This device's registration with the connection's server, whatever UID it presented.
     pub fn own_registration(&self, conn: &Connection) -> Result<Option<Registration>, Error> {
         let r = self.store.load(&server_key(conn.server()))?;
@@ -187,6 +267,7 @@ impl Agent {
 
     /// PROBE: checks that the server is an EMS and reads its serial. Registers nothing.
     pub async fn probe(&self, conn: &Connection) -> Result<ProbeReply, Error> {
+        self.log_request("probe", &self.uid, None);
         let reply = conn
             .exchange(|ip| {
                 message::encode(
@@ -196,6 +277,7 @@ impl Agent {
                 )
             })
             .await?;
+        log_reply("probe", &reply);
         let p = ProbeReply::from_reply(&reply)?;
         log_notes("probe", &p.notes);
         Ok(p)
@@ -216,11 +298,13 @@ impl Agent {
         let sysinfo = crate::debug_override::apply(sysinfo, &self.overrides);
         log_sysinfo("register", &sysinfo);
         let body = message::register(&sysinfo, key)?;
+        self.log_request("register", &self.uid, None);
         let reply = conn
             .exchange(|ip| {
                 message::encode(&self.header(&self.uid, ip, None), Kind::Register, &body)
             })
             .await?;
+        log_reply("register", &reply);
         let rr = RegisterReply::from_reply(&reply)?;
         tracing::debug!(
             rules_field_present = reply.fields.get("ZHVR").is_some(),
@@ -249,6 +333,7 @@ impl Agent {
         let uid = match rr.new_uid.as_deref().map(Uid::parse) {
             Some(Ok(u)) => {
                 tracing::info!("EMS assigned a new endpoint UID for this server");
+                tracing::debug!(uid = %u, presented = %self.uid, "EMS-assigned endpoint UID");
                 u
             }
             Some(Err(_)) => return Err(Error::Protocol("NEW_GUID is not a UID".into())),
@@ -317,11 +402,21 @@ impl Agent {
             &sysinfo,
         );
         let body = message::keepalive(&sysinfo, &User::default())?;
+        self.log_request(
+            if full {
+                "keepalive (full)"
+            } else {
+                "keepalive"
+            },
+            &uid,
+            Some(&reg),
+        );
         let reply = conn
             .exchange(|ip| {
                 message::encode(&self.header(&uid, ip, Some(&reg)), Kind::Keepalive, &body)
             })
             .await?;
+        log_reply("keepalive", &reply);
         let ka = KeepaliveReply::from_reply(&reply)?;
         log_notes("keepalive", &ka.notes);
         log_cert_revoke("keepalive", &reply);
@@ -353,6 +448,17 @@ impl Agent {
         apply_pushed(&mut reg, &ka.pushed);
         reg.last_keepalive = Some(unix_now());
         self.store.save(&reg)?;
+        tracing::debug!(
+            full,
+            tags = %reg.tags,
+            rules_stored = reg.host_rules.content.is_some(),
+            rules_checksum = %reg.host_rules.checksum,
+            rules_sent = %reg.rules_sent,
+            ka_interval = reg.ka_interval,
+            quarantined = reg.quarantined,
+            renew = ka.renew,
+            "EMS registration after keepalive"
+        );
         Ok(Keepalive::Kept {
             tags: reg.tags,
             renew: ka.renew,
@@ -367,6 +473,8 @@ impl Agent {
         let serial = EmsSerial::parse(&reg.serial)
             .map_err(|_| Error::Store("stored serial is invalid".into()))?;
         let nwifs = fortino_proto_ems::sysinfo::nwifs(&report::interfaces(&self.facts));
+        self.log_request("tag", &uid, Some(&reg));
+        tracing::debug!(rules = %rules, nwifs = %nwifs, "EMS host-verification report");
         let reply = conn
             .exchange(|local| {
                 let (ip, mac) = self.address(local);
@@ -383,6 +491,7 @@ impl Agent {
                 })
             })
             .await?;
+        log_reply("tag", &reply);
         let t = TagReply::from_reply(&reply)?;
         log_notes("tag", &t.notes);
         log_cert_revoke("tag", &reply);
@@ -402,13 +511,37 @@ impl Agent {
     pub async fn check_host(&self, conn: &Connection) -> Result<Option<String>, Error> {
         let reg = self.registration(conn)?.ok_or(Error::NotRegistered)?;
         let Some(xml) = reg.host_rules.content.as_deref() else {
+            tracing::debug!(
+                "no host-verification rules (ZHVR) from this EMS yet: nothing to report, so no compliance tag can be earned"
+            );
             return Ok(None);
         };
         let rules =
             fortino_proto_ems::hv::parse(xml).map_err(|e| Error::Protocol(e.to_string()))?;
         let facts = crate::debug_override::host_facts(&self.facts, &self.overrides);
+        if tracing::enabled!(tracing::Level::DEBUG) {
+            tracing::debug!(
+                rules = rules.rules.len(),
+                tags = ?rules.tags,
+                os_version = %facts.os_version,
+                "EMS host-verification rules"
+            );
+            for r in &rules.rules {
+                let features: Vec<&str> = r.criteria.iter().map(|c| c.feature.as_str()).collect();
+                tracing::debug!(
+                    rule = %r.name,
+                    flag = r.flag,
+                    os = %r.os,
+                    features = ?features,
+                    tag = ?r.tag,
+                    matched = crate::hostcheck::rule_matches(r, &facts),
+                    "EMS host-verification rule"
+                );
+            }
+        }
         let bits = crate::hostcheck::evaluate(&rules, &facts);
         if bits.to_string() == reg.rules_sent {
+            tracing::debug!(rules = %bits, tags = %reg.tags, "host-verification result unchanged; not reported again");
             return Ok(None);
         }
         self.report_rules(conn, &bits).await.map(Some)
@@ -432,11 +565,13 @@ impl Agent {
         }
         let uid = self.uid_for(reg)?;
         let body = message::deregister(&self.facts.hostname, &uid)?;
+        self.log_request("deregister", &uid, Some(reg));
         let reply = conn
             .exchange(|ip| {
                 message::encode(&self.header(&uid, ip, Some(reg)), Kind::Keepalive, &body)
             })
             .await?;
+        log_reply("deregister", &reply);
         let ka = KeepaliveReply::from_reply(&reply)?;
         if ka.keep {
             return Err(Error::Refused("the EMS kept the registration".into()));
@@ -566,6 +701,38 @@ mod tests {
                 "{debug:?} -> {now}"
             );
         }
+    }
+
+    /// The debug reply log shows short status values, never pushed objects or credentials.
+    #[test]
+    fn reply_values_shown_in_the_debug_log() {
+        assert!(shown_reply_value("REG", "0"));
+        assert!(shown_reply_value("TAG", "0101"));
+        assert!(shown_reply_value("TENANT", &"0".repeat(32)));
+        assert!(!shown_reply_value("ZHVR", "x"));
+        assert!(!shown_reply_value("ONNET", "x"));
+        assert!(!shown_reply_value("CERT_REVOKE", "1"));
+        assert!(!shown_reply_value("SOME_TOKEN", "x"));
+        assert!(!shown_reply_value("WF_PAGE_URL", &"u".repeat(65)));
+    }
+
+    /// The debug log names where the presented UID comes from.
+    #[test]
+    fn uid_sources() {
+        let dir = tempfile::tempdir().unwrap();
+        let mac = agent(dir.path(), THIS);
+        let this = Uid::parse(THIS).unwrap();
+        let debug = Uid::parse(DEBUG).unwrap();
+        assert_eq!(mac.uid_source(&this, None), "device");
+        assert_eq!(mac.uid_source(&debug, None), "debug");
+        assert_eq!(
+            mac.uid_source(&this, Some(&record(Some(THIS), None))),
+            "device"
+        );
+        let mut assigned = record(Some(THIS), None);
+        assigned.uid = OTHER.into();
+        let other = Uid::parse(OTHER).unwrap();
+        assert_eq!(mac.uid_source(&other, Some(&assigned)), "ems-assigned");
     }
 
     /// Registering while a registration under another UID exists fails before anything is
