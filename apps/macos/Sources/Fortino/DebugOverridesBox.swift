@@ -31,11 +31,20 @@ func debugOverridesError(_ rows: [DebugKV]) -> String? {
         if row.value.contains(where: \.isNewline) {
             return "“\(key)” has a line break in its value."
         }
+        if key == "UID" && !isEndpointUid(row.value) {
+            return "UID must be 32 hexadecimal digits (dashes allowed)."
+        }
         if !seen.insert(key).inserted {
             return "“\(key)” is set more than once."
         }
     }
     return rows.count > 64 ? "Too many overrides." : nil
+}
+
+/// An endpoint UID as the daemon accepts it: 32 hex digits once spaces and dashes are removed.
+func isEndpointUid(_ value: String) -> Bool {
+    let hex = value.trimmingCharacters(in: .whitespaces).filter { $0 != "-" }
+    return hex.count == 32 && hex.allSatisfy(\.isHexDigit)
 }
 
 /// Builds the wire map from the rows: non-empty keys only, trimmed keys, verbatim values.
@@ -68,7 +77,7 @@ struct DebugOverridesBox: View {
         Section {
             DisclosureGroup(isExpanded: $expanded) {
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("Overrides the SYSINFO values sent to this profile's EMS, for testing how the EMS responds. Keys are SYSINFO names, e.g. OSVER, FCTVER, AVSIG_VER. These values may not be truthful — use only for your own EMS testing.")
+                    Text("Overrides the SYSINFO values sent to this profile's EMS, for testing how the EMS responds. Keys are SYSINFO names, e.g. OSVER, FCTVER, AVSIG_VER. UID sets the endpoint UID this profile presents instead of this Mac's own; changing it later leaves the earlier registration in place until you remove it in EMS Setup. These values may not be truthful — use only for your own EMS testing.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)

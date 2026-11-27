@@ -97,8 +97,8 @@ extension DaemonClient {
 
 /// This Mac's registration state with one EMS (`ems.status`).
 public struct EmsStatus: Decodable, Equatable {
-    /// unconfigured, managed-by-forticlient, held-by-forticlient, not-registered, registered,
-    /// stale, quarantined.
+    /// unconfigured, managed-by-forticlient, held-by-forticlient, other-uid, not-registered,
+    /// registered, stale, quarantined.
     public let state: String
     public let registeredAt: Int?
     public let lastKeepalive: Int?
@@ -108,15 +108,23 @@ public struct EmsStatus: Decodable, Equatable {
     public let key: Bool?
     /// Why the EMS refused the last registration, while this Mac isn't registered.
     public let refusal: EmsRefusal?
+    /// Debug only: the profiles for this server present a debug endpoint UID, not this Mac's.
+    public let debugUid: Bool?
+    /// With `other-uid`: whether the registration was made under a debug UID (else under this
+    /// Mac's own).
+    public let registeredDebugUid: Bool?
 
     public init(state: String, registeredAt: Int? = nil, lastKeepalive: Int? = nil, rules: Bool? = nil,
-                key: Bool? = nil, refusal: EmsRefusal? = nil) {
+                key: Bool? = nil, refusal: EmsRefusal? = nil, debugUid: Bool? = nil,
+                registeredDebugUid: Bool? = nil) {
         self.state = state
         self.registeredAt = registeredAt
         self.lastKeepalive = lastKeepalive
         self.rules = rules
         self.key = key
         self.refusal = refusal
+        self.debugUid = debugUid
+        self.registeredDebugUid = registeredDebugUid
     }
 
     /// Registered and checked in, yet the EMS sent no rules: it likely doesn't recognize this
@@ -159,6 +167,16 @@ extension DaemonClient {
     public func leaveEms(server: EmsServer) async throws -> LeaveReply {
         struct Params: Encodable { let server: String }
         return try await call("ems.leave", Params(server: server.display))
+    }
+
+    /// Removes this Mac's registration with `server` (the EMS deletes the device record), keeping
+    /// the approval, connection key and profiles. Returns the service's outcome: deregistered,
+    /// none or approval-required.
+    public func deregisterEms(server: EmsServer) async throws -> String {
+        struct Params: Encodable { let server: String }
+        struct Reply: Decodable { let status: String }
+        let r: Reply = try await call("ems.deregister", Params(server: server.display))
+        return r.status
     }
 
     /// Saves the connection key for `server` (nil removes it). Returns the service's outcome:

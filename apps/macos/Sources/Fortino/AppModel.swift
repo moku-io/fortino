@@ -492,6 +492,18 @@ final class AppModel: ObservableObject {
         }
     }
 
+    /// Removes this Mac's registration with `server`, keeping the approval and the key.
+    func deregisterEms(_ server: EmsServer) async throws -> String {
+        do {
+            let r = try await require().deregisterEms(server: server)
+            await refreshEmsStatus()
+            return r
+        } catch {
+            await refreshEmsStatus()
+            throw error
+        }
+    }
+
     /// Saves (or with nil removes) the connection key for `server`.
     func setEmsKey(_ server: EmsServer, key: String?) async throws -> String {
         let r = try await require().setEmsKey(server: server, key: key)

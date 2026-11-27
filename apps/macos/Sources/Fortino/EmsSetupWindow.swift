@@ -73,6 +73,13 @@ struct EmsSetupWindow: View {
                 .fixedSize(horizontal: false, vertical: true)
         }
 
+        if let note = input.debugNote {
+            Label(note, systemImage: "ladybug")
+                .font(.callout)
+                .foregroundStyle(.orange)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+
         if let block = input.roadblock {
             RoadblockCard(step: block) { perform($0, profile: profile, server: server) }
         } else if input.steps.allSatisfy({ $0.state == .done || $0.state == .waiting }) {
@@ -158,6 +165,23 @@ struct EmsSetupWindow: View {
             uninstallFortiClient()
         case .copyDetails:
             copyDetails(input(profile, server), profile: profile)
+        case .openProfile:
+            model.select(profile.id)
+            openWindow(id: "profiles")
+        case .removeRegistration:
+            guard confirmRemoveRegistration(server) else { return }
+            run {
+                switch try await model.deregisterEms(server) {
+                case "deregistered":
+                    return "Removed: the EMS deleted the earlier device record. Next: register this Mac."
+                case "none":
+                    return "Fortino has no registration with this EMS any more."
+                case "approval-required":
+                    return "This server needs to be allowed on this Mac first."
+                case let other:
+                    return "The service answered “\(other)”."
+                }
+            }
         case .approve:
             run {
                 if try await model.approveWithCertificateCheck(server) {
@@ -180,6 +204,8 @@ struct EmsSetupWindow: View {
                     return "FortiClient already manages this Mac on this EMS; Fortino uses that registration."
                 case "held-by-forticlient":
                     return "Not registered: FortiClient holds this Mac's registration with this EMS. See the step above."
+                case "other-uid":
+                    return "Not registered: Fortino already has a registration with this EMS under another UID. See the step above."
                 case "approval-required":
                     return "This server needs to be allowed on this Mac first."
                 default:
@@ -187,6 +213,17 @@ struct EmsSetupWindow: View {
                 }
             }
         }
+    }
+
+    /// Asks before the EMS deletes the device record: IT sees it go, and it can't be undone
+    /// from here.
+    private func confirmRemoveRegistration(_ server: EmsServer) -> Bool {
+        let alert = NSAlert()
+        alert.messageText = "Remove this Mac's registration from the EMS?"
+        alert.informativeText = "Fortino asks \(server.display) to delete the device record it made under the earlier UID. Your IT administrator sees it go, with its compliance tags. The permission on this Mac, the connection key and this profile stay; registering again creates a record under the UID this profile presents now."
+        alert.addButton(withTitle: "Remove Registration")
+        alert.addButton(withTitle: "Cancel")
+        return alert.runModal() == .alertFirstButtonReturn
     }
 
     /// Saves the connection key, then registers with it.
@@ -301,6 +338,7 @@ struct EmsSetupWindow: View {
                      "EMS state: \(input.status?.state ?? "unknown")",
                      "Connection key saved: \(input.status?.key == true ? "yes" : "no")"]
         if let f = input.status?.refusal { lines.append("EMS refused registration: \(f.reason)") }
+        if input.status?.debugUid == true { lines.append("Debug UID: yes") }
         for s in input.steps {
             lines.append("- \(s.title): \(Self.word(s.state)). \(s.detail)")
         }
@@ -374,6 +412,8 @@ extension EmsAction {
         case .openFortiClient: return "Open FortiClient"
         case .uninstallFortiClient: return "Uninstall FortiClient…"
         case .copyDetails: return "Copy Details for IT"
+        case .removeRegistration: return "Remove Registration…"
+        case .openProfile: return "Open Profile"
         }
     }
 }

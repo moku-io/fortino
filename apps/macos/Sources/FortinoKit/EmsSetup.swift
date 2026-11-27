@@ -40,6 +40,10 @@ public enum EmsAction: Equatable, Sendable {
     case openFortiClient
     case uninstallFortiClient
     case copyDetails
+    /// Debug UID only: the EMS deletes the registration made under another UID.
+    case removeRegistration
+    /// Debug UID only: open the profile, whose Debug: EMS parameters hold the UID.
+    case openProfile
 }
 
 /// One way out of a blocked step: what to do, how, and the button that starts it.
@@ -100,6 +104,13 @@ public extension EmsSetupInput {
     /// The first step that needs the user, if any: the roadblock the window leads with.
     var roadblock: EmsStep? {
         steps.first { $0.state == .todo || $0.state == .blocked }
+    }
+
+    /// Debug only: says the steps describe a debug endpoint UID, not this Mac's own.
+    var debugNote: String? {
+        status?.debugUid == true
+            ? "Debug: this profile presents a debug endpoint UID (Debug: EMS parameters), not this Mac's own. The steps below are for that UID."
+            : nil
     }
 
     private var approved: Bool? {
@@ -181,6 +192,8 @@ public extension EmsSetupInput {
             ]
             step.watches = true
             return step
+        case "other-uid":
+            return otherUidStep
         case "quarantined":
             var step = EmsStep(id: .registration, state: .blocked, title: title,
                                detail: "Your IT administrator quarantined this Mac on the EMS. Only they can release it.",
@@ -200,6 +213,39 @@ public extension EmsSetupInput {
                            detail: "Registering creates a device record for this Mac on the EMS, which your IT administrator can see. Register now to find problems before you enter your VPN password; otherwise Fortino registers when you connect.",
                            action: .registerNow, secondary: .enrollWithPackage)
         }
+    }
+
+    /// Debug UID only: Fortino's registration was made under another UID than the profile
+    /// presents now. Registering again would leave that device record on the EMS, so Fortino
+    /// uses neither until the user removes it or puts the UID back.
+    private var otherUidStep: EmsStep {
+        let madeUnderDebug = status?.registeredDebugUid == true
+        let presentsDebug = status?.debugUid == true
+        let what: String
+        switch (madeUnderDebug, presentsDebug) {
+        case (false, _):
+            what = "Fortino registered this Mac with this EMS under this Mac's own endpoint UID, and this profile now sets a debug UID."
+        case (true, false):
+            what = "Fortino registered this Mac with this EMS under a debug UID, and this profile no longer sets one."
+        case (true, true):
+            what = "Fortino registered this Mac with this EMS under a different debug UID from the one this profile now sets."
+        }
+        var step = EmsStep(id: .registration, state: .blocked, title: "Registration",
+                           detail: "\(what) Registering under the current UID would leave the earlier device record behind on the EMS, so Fortino uses neither until you choose:",
+                           action: nil, secondary: nil)
+        step.fixes = [
+            EmsFix(title: "Remove the earlier registration",
+                   detail: "Fortino asks the EMS to delete the device record it made under the earlier UID; your IT administrator sees it go. The permission on this Mac and any connection key stay. Then register again, now or when you connect.",
+                   action: .removeRegistration),
+            madeUnderDebug
+                ? EmsFix(title: "Set the debug UID back",
+                         detail: "In this profile's Debug: EMS parameters, set UID back to the value the registration was made with. Fortino then uses that registration again.",
+                         action: .openProfile)
+                : EmsFix(title: "Remove the debug UID",
+                         detail: "Delete the UID row in this profile's Debug: EMS parameters. Fortino then uses its registration under this Mac's own UID again.",
+                         action: .openProfile),
+        ]
+        return step
     }
 
     /// The EMS refused the last registration.

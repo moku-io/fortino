@@ -40,8 +40,11 @@ pub struct Agent {
     pub compat: Compat,
     /// Facts about this machine.
     pub facts: Facts,
-    /// Default endpoint UID for new registrations.
+    /// Endpoint UID presented for new registrations: `device_uid`, or a debug `UID` override.
     pub uid: Uid,
+    /// This device's own endpoint UID (platform UUID or `[ems] uid`). Tells this device's
+    /// registrations from records another device left in the store.
+    pub device_uid: Uid,
     /// Registrations.
     pub store: Store,
     /// Debug only: SYSINFO overrides applied to register/keepalive reports. Empty in normal
@@ -153,16 +156,33 @@ impl Agent {
         Uid::parse(&reg.uid).map_err(|_| Error::Store("stored endpoint UID is invalid".into()))
     }
 
-    /// The registration for the connection's server, if this device made it.
-    pub fn registration(&self, conn: &Connection) -> Result<Option<Registration>, Error> {
+    /// This device's registration with the connection's server, whatever UID it presented.
+    pub fn own_registration(&self, conn: &Connection) -> Result<Option<Registration>, Error> {
         let r = self.store.load(&server_key(conn.server()))?;
-        if let Some(d) = r.as_ref().and_then(|r| r.device_uid.as_deref())
-            && d != self.uid.to_string()
+        if r.as_ref()
+            .is_some_and(|r| !r.made_by(self.device_uid.as_str()))
         {
             tracing::warn!(ems = %conn.server(), "the stored EMS registration was made by another device; not using it");
             return Ok(None);
         }
         Ok(r)
+    }
+
+    /// The registration for the connection's server, if this device made it under the UID
+    /// this agent presents.
+    pub fn registration(&self, conn: &Connection) -> Result<Option<Registration>, Error> {
+        Ok(self
+            .own_registration(conn)?
+            .filter(|r| r.presented_uid(self.device_uid.as_str()) == self.uid.as_str()))
+    }
+
+    /// This device's registration with the connection's server made under another UID than
+    /// this agent presents (a debug `UID` override was set, changed or removed since). It is
+    /// neither used nor replaced: registering again would leave its record behind on the EMS.
+    pub fn other_uid_registration(&self, conn: &Connection) -> Result<Option<Registration>, Error> {
+        Ok(self
+            .own_registration(conn)?
+            .filter(|r| r.presented_uid(self.device_uid.as_str()) != self.uid.as_str()))
     }
 
     /// PROBE: checks that the server is an EMS and reads its serial. Registers nothing.
@@ -188,6 +208,9 @@ impl Agent {
         conn: &Connection,
         key: Option<&str>,
     ) -> Result<Registration, Error> {
+        if self.other_uid_registration(conn)?.is_some() {
+            return Err(Error::OtherUid);
+        }
         let probe = self.probe(conn).await?;
         let sysinfo = report::full(&self.facts, &self.compat, None)?;
         let sysinfo = crate::debug_override::apply(sysinfo, &self.overrides);
@@ -234,7 +257,8 @@ impl Agent {
         let mut reg = Registration {
             server: server_key(conn.server()),
             uid: uid.to_string(),
-            device_uid: Some(self.uid.to_string()),
+            device_uid: Some(self.device_uid.to_string()),
+            debug_uid: (self.uid != self.device_uid).then(|| self.uid.to_string()),
             serial: r.serial.to_string(),
             host: r.host,
             tenant: None,
@@ -393,14 +417,24 @@ impl Agent {
     /// Deregisters and removes the local registration. Refused while quarantined.
     pub async fn deregister(&self, conn: &Connection) -> Result<(), Error> {
         let reg = self.registration(conn)?.ok_or(Error::NotRegistered)?;
+        self.deregister_record(conn, &reg).await
+    }
+
+    /// Deregisters `reg` under the UID the EMS knows it by, whatever UID this agent presents,
+    /// and removes it locally once the EMS has let it go. Refused while quarantined.
+    pub async fn deregister_record(
+        &self,
+        conn: &Connection,
+        reg: &Registration,
+    ) -> Result<(), Error> {
         if reg.quarantined {
             return Err(Error::Refused("the EMS has quarantined this device".into()));
         }
-        let uid = self.uid_for(&reg)?;
+        let uid = self.uid_for(reg)?;
         let body = message::deregister(&self.facts.hostname, &uid)?;
         let reply = conn
             .exchange(|ip| {
-                message::encode(&self.header(&uid, ip, Some(&reg)), Kind::Keepalive, &body)
+                message::encode(&self.header(&uid, ip, Some(reg)), Kind::Keepalive, &body)
             })
             .await?;
         let ka = KeepaliveReply::from_reply(&reply)?;
@@ -439,17 +473,15 @@ mod tests {
     const THIS: &str = "0A1B2C3D4E5F60718293A4B5C6D7E8F9";
     const OTHER: &str = "277963E3DEAC437E9BB2B91DE1C49AFE";
 
-    /// A registration this device didn't make (a state directory copied from another Mac, or
-    /// one made under another `[ems] uid`) is not used: its serial would claim a registration
-    /// this device doesn't have, and its keepalives would keep another Mac's record alive.
-    #[test]
-    fn a_registration_from_another_device_is_not_used() {
-        let dir = tempfile::tempdir().unwrap();
-        let record = |device: Option<&str>| Registration {
+    const DEBUG: &str = "5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A";
+
+    fn record(device: Option<&str>, debug: Option<&str>) -> Registration {
+        Registration {
             server: "ems.test:8013".into(),
             install_uid: None,
-            uid: THIS.into(),
+            uid: debug.unwrap_or(THIS).into(),
             device_uid: device.map(str::to_owned),
+            debug_uid: debug.map(str::to_owned),
             serial: "FCTEMS0000000001".into(),
             host: "ems.test".into(),
             tenant: None,
@@ -466,26 +498,87 @@ mod tests {
             off_net: Received::default(),
             registered_at: 1,
             last_keepalive: None,
-        };
-        let agent = Agent {
+        }
+    }
+
+    /// An agent of device `THIS` presenting `uid`.
+    fn agent(dir: &std::path::Path, uid: &str) -> Agent {
+        Agent {
             compat: Compat::default(),
             facts: Facts::default(),
-            uid: Uid::parse(THIS).unwrap(),
-            store: Store::open(dir.path()).unwrap(),
+            uid: Uid::parse(uid).unwrap(),
+            device_uid: Uid::parse(THIS).unwrap(),
+            store: Store::open(dir).unwrap(),
             overrides: Default::default(),
-        };
-        let conn = Connection::new(
+        }
+    }
+
+    fn conn() -> Connection {
+        Connection::new(
             "ems.test:8013".parse().unwrap(),
             &fortino_tls::Trust::Pinned(vec![[0; 32]]),
         )
-        .unwrap();
+        .unwrap()
+    }
+
+    /// A registration this device didn't make (a state directory copied from another Mac, or
+    /// one made under another `[ems] uid`) is not used: its serial would claim a registration
+    /// this device doesn't have, and its keepalives would keep another Mac's record alive.
+    #[test]
+    fn a_registration_from_another_device_is_not_used() {
+        let dir = tempfile::tempdir().unwrap();
+        let agent = agent(dir.path(), THIS);
         for (device, used) in [(Some(OTHER), false), (Some(THIS), true), (None, true)] {
-            agent.store.save(&record(device)).unwrap();
+            agent.store.save(&record(device, None)).unwrap();
             assert_eq!(
-                agent.registration(&conn).unwrap().is_some(),
+                agent.registration(&conn()).unwrap().is_some(),
                 used,
                 "{device:?}"
             );
+            assert!(agent.other_uid_registration(&conn()).unwrap().is_none());
         }
+    }
+
+    /// A registration this device made under another UID than it presents now (a debug UID
+    /// set, changed or removed since) is neither used nor replaced.
+    #[test]
+    fn a_registration_under_another_uid_is_held_apart() {
+        let dir = tempfile::tempdir().unwrap();
+        let cases = [
+            // (made under, presented now, usable)
+            (None, THIS, true),
+            (Some(DEBUG), DEBUG, true),
+            (None, DEBUG, false),
+            (Some(DEBUG), THIS, false),
+            (Some(DEBUG), OTHER, false),
+        ];
+        for (debug, now, usable) in cases {
+            let agent = agent(dir.path(), now);
+            agent.store.save(&record(Some(THIS), debug)).unwrap();
+            assert_eq!(
+                agent.registration(&conn()).unwrap().is_some(),
+                usable,
+                "{debug:?} -> {now}"
+            );
+            assert_eq!(
+                agent.other_uid_registration(&conn()).unwrap().is_some(),
+                !usable,
+                "{debug:?} -> {now}"
+            );
+        }
+    }
+
+    /// Registering while a registration under another UID exists fails before anything is
+    /// sent, and leaves that record in place.
+    #[tokio::test]
+    async fn registering_over_another_uid_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let agent = agent(dir.path(), DEBUG);
+        agent.store.save(&record(Some(THIS), None)).unwrap();
+        assert!(matches!(
+            agent.register(&conn(), None).await,
+            Err(Error::OtherUid)
+        ));
+        assert!(agent.own_registration(&conn()).unwrap().is_some());
     }
 }

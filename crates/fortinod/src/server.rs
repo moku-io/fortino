@@ -340,7 +340,12 @@ impl Conn {
                 let Some(ems) = s.ems.as_ref() else {
                     return Ok(serde_json::json!({"state":"unconfigured"}));
                 };
-                let info = ems.status(&server).map_err(enrollment_error)?;
+                // Debug only: a debug UID on the caller's profiles for this server decides which
+                // registration is this Mac's, as it does when they connect.
+                let overrides = s.ems_debug_overrides(self.peer.uid, &server)?;
+                let info = ems
+                    .status_with(&server, &overrides)
+                    .map_err(enrollment_error)?;
                 let mut v = serde_json::json!({"state": info.state.as_str()});
                 if let Some(t) = info.registered_at {
                     v["registeredAt"] = t.into();
@@ -355,7 +360,39 @@ impl Conn {
                 if let Some(f) = info.refusal {
                     v["refusal"] = serde_json::json!({"reason": f.reason, "key": f.key});
                 }
+                if info.debug_uid {
+                    v["debugUid"] = true.into();
+                }
+                if let Some(d) = info.registered_debug_uid {
+                    v["registeredDebugUid"] = d.into();
+                }
                 Ok(v)
+            }
+            method::EMS_DEREGISTER => {
+                #[derive(serde::Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Deregister {
+                    server: String,
+                }
+                let p: Deregister = parse_params(params)?;
+                let server: fortino_config::EmsServer = p.server.parse().map_err(|_| {
+                    ProtoError::new(ErrorCode::InvalidRequest, "Invalid EMS address")
+                })?;
+                let ems = s.ems.as_ref().ok_or_else(|| {
+                    ProtoError::new(ErrorCode::UnsupportedPolicy, "EMS enrollment unavailable")
+                })?;
+                let status = ems.deregister(&server).await.map_err(|e| match e {
+                    // Here a refusal is the EMS keeping the record, not refusing a registration.
+                    fortino_ems::Error::Refused(reason) => ProtoError::new(
+                        ErrorCode::UnsupportedPolicy,
+                        format!("The registration stays: {reason}.")
+                            .chars()
+                            .take(300)
+                            .collect::<String>(),
+                    ),
+                    e => enrollment_error(e),
+                })?;
+                Ok(serde_json::json!({"status": status}))
             }
             method::EMS_SET_KEY => {
                 #[derive(serde::Deserialize)]
@@ -608,6 +645,10 @@ fn enrollment_error(e: fortino_ems::Error) -> ProtoError {
         Error::Protocol(_) => (
             ErrorCode::InvalidRequest,
             "Invalid enrollment data or unsupported EMS reply.",
+        ),
+        Error::OtherUid => (
+            ErrorCode::UnsupportedPolicy,
+            "This Mac is registered with this EMS under another endpoint UID than this profile presents. Remove that registration in EMS Setup first.",
         ),
         Error::Store(_) | Error::NotRegistered => (
             ErrorCode::BackendFailure,

@@ -1054,3 +1054,200 @@ async fn a_record_from_another_device_is_not_this_macs() {
     assert_eq!(mock.state.lock().unwrap().endpoints.len(), 1);
     assert!(store.load("ems.test:8013").unwrap().is_none());
 }
+
+/// This Mac's own UID in these tests (`base_facts`), and a debug one.
+const MAC_UID: &str = "0A1B2C3D4E5F60718293A4B5C6D7E8F9";
+const DEBUG_UID: &str = "5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A";
+
+/// Workers around a fake tunnel worker, for EMS steps outside a connection.
+fn fake_workers(mock: &ems::MockEms, dir: &std::path::Path) -> EmsWorkers {
+    use fortino_core::worker::{FakeWorker, FakeWorkerConfig};
+    let mut workers = EmsWorkers::new(
+        Arc::new(FakeWorker {
+            config: FakeWorkerConfig::default(),
+        }),
+        Settings {
+            state_dir: dir.into(),
+            package_approvals: None,
+            uid: None,
+            compat: Default::default(),
+            servers: HashMap::from([(
+                "ems.test:8013".into(),
+                ServerSettings {
+                    trust: Trust::Roots(vec![mock.handle.cert_der.clone()]),
+                    register: true,
+                    key_file: None,
+                },
+            )]),
+            settle: Duration::ZERO,
+            min_ka_interval: Duration::ZERO,
+            retry: Duration::from_millis(100),
+        },
+        Arc::new(|| Some(base_facts())),
+    );
+    workers.connect_override = Some(mock.handle.addr);
+    workers
+}
+
+fn registered_uids(mock: &ems::MockEms) -> Vec<String> {
+    let mut v: Vec<String> = mock
+        .state
+        .lock()
+        .unwrap()
+        .endpoints
+        .keys()
+        .cloned()
+        .collect();
+    v.sort();
+    v
+}
+
+/// A registration made under another UID than the profile presents now (a debug UID set,
+/// changed or removed) is neither used nor replaced: status and registration say so, until
+/// it is deregistered under the UID the EMS knows it by. Leaving deregisters it the same way.
+#[tokio::test]
+async fn a_registration_under_another_uid_waits_for_its_removal() {
+    use fortino_ems::service::EmsState;
+
+    let mock = ems::start(&ems_scenario()).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let server: fortino_config::EmsServer = "ems.test:8013".parse().unwrap();
+    let workers = fake_workers(&mock, dir.path());
+    let debug =
+        std::collections::BTreeMap::from([("UID".to_string(), DEBUG_UID.to_ascii_lowercase())]);
+    workers.set_key(&server, Some("k3y")).unwrap();
+    assert_eq!(
+        workers.enroll(server.clone(), None).await.unwrap().0,
+        "registered"
+    );
+    assert_eq!(registered_uids(&mock), [MAC_UID]);
+
+    // The profile now sets a debug UID.
+    let st = workers.status_with(&server, &debug).unwrap();
+    assert_eq!(st.state, EmsState::OtherUid);
+    assert!(st.debug_uid);
+    assert_eq!(st.registered_debug_uid, Some(false));
+    assert_eq!(workers.status(&server).unwrap().state, EmsState::Stale);
+    assert_eq!(
+        workers
+            .enroll_with(server.clone(), None, debug.clone())
+            .await
+            .unwrap()
+            .0,
+        "other-uid"
+    );
+    assert_eq!(
+        registered_uids(&mock),
+        [MAC_UID],
+        "nothing registered over it"
+    );
+
+    // Removing it deregisters this Mac's UID and keeps the key.
+    assert_eq!(workers.deregister(&server).await.unwrap(), "deregistered");
+    assert!(registered_uids(&mock).is_empty());
+    assert_eq!(workers.deregister(&server).await.unwrap(), "none");
+    assert!(workers.status(&server).unwrap().key);
+
+    // Registered under the debug UID; without it the registration is held apart.
+    assert_eq!(
+        workers
+            .enroll_with(server.clone(), None, debug.clone())
+            .await
+            .unwrap()
+            .0,
+        "registered"
+    );
+    assert_eq!(registered_uids(&mock), [DEBUG_UID]);
+    assert_eq!(
+        workers.status_with(&server, &debug).unwrap().state,
+        EmsState::Stale
+    );
+    let st = workers.status(&server).unwrap();
+    assert_eq!(st.state, EmsState::OtherUid);
+    assert!(!st.debug_uid);
+    assert_eq!(st.registered_debug_uid, Some(true));
+
+    // Leaving deregisters it under the debug UID, which no profile names any more.
+    let left = workers.leave(&server).await.unwrap();
+    assert!(left.deregistered && left.kept.is_none(), "{left:?}");
+    assert!(registered_uids(&mock).is_empty());
+}
+
+/// On connect, a registration under another UID is not used: no serial, nothing registered,
+/// and the failure says how to get out.
+#[tokio::test]
+async fn connecting_with_another_uid_presents_nothing_and_says_why() {
+    let mut r = start(true, Some("k3y"), ems_scenario()).await;
+    assert!(matches!(until_up_or_end(&mut r).await, WorkerEvent::Up(_)));
+    stop(&mut r).await;
+    assert_eq!(registered_uids(&r.ems), [MAC_UID]);
+
+    // Same state directory, now with a debug UID on the profile.
+    let workers = {
+        let inner = NativeWorker {
+            trust: Trust::Roots(vec![r._gw.cert_der.clone()]),
+            identity: ClientIdentity::forticlient("mac-01"),
+            devices: Arc::new(MemoryDevices::default()),
+            connect_override: Some(r._gw.addr),
+        };
+        let f = r.facts.clone();
+        let mut w = EmsWorkers::new(
+            Arc::new(inner),
+            Settings {
+                package_approvals: None,
+                state_dir: r._dir.path().join("ems"),
+                uid: None,
+                compat: Default::default(),
+                servers: HashMap::from([(
+                    "ems.test:8013".to_owned(),
+                    ServerSettings {
+                        trust: Trust::Roots(vec![r.ems.handle.cert_der.clone()]),
+                        key_file: None,
+                        register: true,
+                    },
+                )]),
+                settle: Duration::from_millis(50),
+                min_ka_interval: Duration::ZERO,
+                retry: Duration::from_millis(100),
+            },
+            Arc::new(move || Some(f.lock().unwrap().clone())),
+        );
+        w.connect_override = Some(r.ems.handle.addr);
+        w
+    };
+    r.h = workers.spawn(WorkerConfig {
+        attempt_id: "a-2".into(),
+        endpoint: Endpoint {
+            host: "sslvpn.test".parse().unwrap(),
+            port: r._gw.addr.port(),
+            realm: None,
+            ems: Some("ems.test:8013".parse().unwrap()),
+        },
+        username: Some("alice".into()),
+        trust_id: "test".into(),
+        ip_policy: IpPolicy::SplitIpv4,
+        ems: None,
+        fct_uid: None,
+        debug_ems_sysinfo: std::collections::BTreeMap::from([(
+            "UID".to_string(),
+            DEBUG_UID.to_string(),
+        )]),
+    });
+    match until_up_or_end(&mut r).await {
+        WorkerEvent::Terminated(t) => {
+            assert_eq!(t.code, Some(ErrorCode::UnsupportedPolicy));
+            assert!(
+                t.message.contains(EMS_REGISTRATION_REQUIRED),
+                "{}",
+                t.message
+            );
+            assert!(t.message.contains("another endpoint UID"), "{}", t.message);
+        }
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+    assert_eq!(
+        registered_uids(&r.ems),
+        [MAC_UID],
+        "nothing registered over it"
+    );
+}

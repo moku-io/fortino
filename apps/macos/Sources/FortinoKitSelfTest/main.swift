@@ -52,6 +52,20 @@ do {
     check(input("held-by-forticlient").roadblock?.watches == true, "held re-checks by itself")
     check(input("not-registered").roadblock?.watches == false, "todo steps wait for the user")
     check(input("quarantined").roadblock?.state == .blocked, "quarantined")
+    // Debug UID: a registration under another UID is held apart until removed or put back.
+    func otherUid(madeUnderDebug: Bool, presentsDebug: Bool) -> EmsSetupInput {
+        EmsSetupInput(server: ems, serverCheck: .reachable(trusted: true),
+                      status: EmsStatus(state: "other-uid", debugUid: presentsDebug ? true : nil,
+                                        registeredDebugUid: madeUnderDebug),
+                      lastResult: nil, connected: false)
+    }
+    let other = otherUid(madeUnderDebug: false, presentsDebug: true)
+    check(other.roadblock?.id == .registration && other.roadblock?.state == .blocked, "other UID blocks registration")
+    check(other.roadblock?.fixes.map(\.action) == [.removeRegistration, .openProfile], "other UID: remove it, or change the UID")
+    check(other.roadblock?.fixes.last?.title == "Remove the debug UID", "made under the Mac's UID: drop the debug UID")
+    check(otherUid(madeUnderDebug: true, presentsDebug: false).roadblock?.fixes.last?.title == "Set the debug UID back", "made under a debug UID: put it back")
+    check(other.steps[3].state == .waiting, "no compliance before a usable registration")
+    check(other.debugNote != nil && input("registered").debugNote == nil, "debug note only with a debug UID")
     check(input("registered", rules: true, ka: 1).roadblock == nil, "all set")
     check(states(input("registered", rules: true, ka: 1)) == [.done, .done, .done, .done, .waiting], "registered with rules")
     check(input("registered", rules: false, ka: 1).steps[3].state == .warning, "no rules after check-in")

@@ -46,6 +46,11 @@ pub enum Error {
     /// No registration for this server.
     #[error("not registered to this EMS")]
     NotRegistered,
+    /// This device is registered with this server under another endpoint UID than the one it
+    /// presents now (a debug `UID` override changed). Registering again would leave that
+    /// record behind on the EMS, so it has to be deregistered first.
+    #[error("registered with this EMS under another endpoint UID")]
+    OtherUid,
     /// Local registration storage.
     #[error("store: {0}")]
     Store(String),

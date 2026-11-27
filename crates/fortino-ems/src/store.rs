@@ -28,11 +28,16 @@ pub struct Registration {
     pub install_uid: Option<String>,
     /// Endpoint UID this registration was made with (the EMS may assign its own).
     pub uid: String,
-    /// This device's UID when the registration was made. A record another device wrote (a
-    /// copied state directory) or made under another `[ems] uid` is not used: presenting its
-    /// serial would claim a registration this device doesn't have.
+    /// This device's own UID (platform UUID or `[ems] uid`) when the registration was made. A
+    /// record another device wrote (a copied state directory) or made under another
+    /// `[ems] uid` is not used: presenting its serial would claim a registration this device
+    /// doesn't have.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device_uid: Option<String>,
+    /// Debug only: the endpoint UID a debug `UID` override presented instead of `device_uid`
+    /// when the registration was made (see [`crate::debug_override`]). `None` in normal use.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub debug_uid: Option<String>,
     /// Server serial, from PROBE and REG.
     pub serial: String,
     /// Host the server names itself.
@@ -88,6 +93,21 @@ struct StoredKey {
 #[derive(Debug, Clone)]
 pub struct Store {
     dir: PathBuf,
+}
+
+impl Registration {
+    /// Whether the device whose own UID is `device_uid` made this registration. A record from
+    /// before devices were recorded counts as this device's.
+    pub fn made_by(&self, device_uid: &str) -> bool {
+        self.device_uid.as_deref().is_none_or(|d| d == device_uid)
+    }
+
+    /// The endpoint UID this registration presented when it was made, for a record
+    /// [`made_by`](Self::made_by) the device whose own UID is `device_uid`: a debug UID, else
+    /// that device's own. The EMS may have assigned another since (`uid`).
+    pub fn presented_uid<'a>(&'a self, device_uid: &'a str) -> &'a str {
+        self.debug_uid.as_deref().unwrap_or(device_uid)
+    }
 }
 
 /// The normalized key for a server.
@@ -263,6 +283,7 @@ mod tests {
             server: server.into(),
             uid: "0A1B2C3D4E5F60718293A4B5C6D7E8F9".into(),
             device_uid: None,
+            debug_uid: None,
             serial: "FCTEMS0000000001".into(),
             host: "ems.test".into(),
             tenant: None,

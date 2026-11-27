@@ -19,8 +19,11 @@
 //!
 //! `--sysinfo KEY=VAL` (repeatable) is the debug SYSINFO override: it replaces or adds a SYSINFO
 //! key in what REGISTER and keepalives report, for testing how an EMS reacts (e.g.
-//! `--sysinfo "OSVER=macOS 26.1.0"` for the golden_gate / Tahoe test). These values may not be
-//! truthful; use only against an EMS you are authorised to test.
+//! `--sysinfo "OSVER=macOS 26.1.0"` for the golden_gate / Tahoe test). Two keys set identity
+//! instead: `--sysinfo "UID=..."` presents a different endpoint UID (same effect as `--uid`, and
+//! it wins over it), and `--sysinfo "COM_SN=..."` a different hardware serial (FCT_SN follows).
+//! These values may not be truthful; use only against an EMS you are authorised to test, and
+//! never another real device's UID or serial.
 
 use std::process::ExitCode;
 
@@ -89,7 +92,15 @@ async fn run() -> Result<(), String> {
     let server: EmsServer = target.parse().map_err(|e| format!("EMS address: {e}"))?;
 
     let facts = fortino_platform::facts::collect().map_err(|e| e.to_string())?;
-    let overrides = parse_overrides(&args)?;
+    // `--uid` is the base endpoint UID; a `--sysinfo UID=...` override still wins over it, the
+    // same precedence the daemon gives `[ems] uid`. `identity` also folds a `COM_SN` override into
+    // the facts so FCT_SN agrees, and drops `UID` from the SYSINFO overrides.
+    let base_uid = arg(&args, "--uid")
+        .map(str::to_owned)
+        .or_else(|| facts.platform_uuid.clone());
+    let device_uid = base_uid.clone();
+    let (uid, facts, overrides) =
+        fortino_ems::debug_override::identity(base_uid, facts, &parse_overrides(&args)?);
     if has(&args, "--facts") {
         let s = report::full(&facts, &Compat::default(), None).map_err(|e| e.to_string())?;
         let s = fortino_ems::debug_override::apply(s, &overrides);
@@ -142,13 +153,7 @@ async fn run() -> Result<(), String> {
         (None, None) => return Err("give --pin (see --print-pin) or --ca".into()),
     };
     let conn = Connection::new(server, &trust).map_err(|e| e.to_string())?;
-    let uid = match arg(&args, "--uid") {
-        Some(u) => u.to_owned(),
-        None => facts
-            .platform_uuid
-            .clone()
-            .ok_or("no platform UUID; pass --uid")?,
-    };
+    let uid = uid.ok_or("no platform UUID; pass --uid")?;
     let state = arg(&args, "--state").unwrap_or("target/ems-state");
     let mut compat = Compat::default();
     if let Some(c) = arg(&args, "--caps") {
@@ -158,6 +163,12 @@ async fn run() -> Result<(), String> {
         compat,
         facts,
         uid: Uid::parse(&uid).map_err(|e| e.to_string())?,
+        device_uid: Uid::parse(
+            device_uid
+                .as_deref()
+                .ok_or("no platform UUID; pass --uid")?,
+        )
+        .map_err(|e| e.to_string())?,
         store: Store::open(state).map_err(|e| e.to_string())?,
         overrides,
     };

@@ -342,7 +342,7 @@ struct EmsStatusRow: View {
     }
 
     private var needsSetup: Bool {
-        ["unconfigured", "not-registered", "held-by-forticlient", "quarantined", nil].contains(status?.state)
+        ["unconfigured", "not-registered", "held-by-forticlient", "other-uid", "quarantined", nil].contains(status?.state)
     }
 
     /// The last attempt failed verifying this EMS server (its own profile's, or another
@@ -364,7 +364,7 @@ struct EmsStatusRow: View {
         // Keepalives run only while connected, so a quiet registration is normal when idle.
         case "stale": return .secondary
         case "quarantined": return .red
-        case "held-by-forticlient": return .orange
+        case "held-by-forticlient", "other-uid": return .orange
         default: return .secondary
         }
     }
@@ -377,6 +377,7 @@ struct EmsStatusRow: View {
         case "quarantined": return "Quarantined"
         case "managed-by-forticlient": return "Managed by FortiClient"
         case "held-by-forticlient": return "Held by FortiClient"
+        case "other-uid": return "Registered Under Another UID"
         // No administrator has approved this server on this Mac yet.
         case "unconfigured": return "Not Approved"
         case "not-registered": return "Registers When You Connect"

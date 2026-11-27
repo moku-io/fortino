@@ -117,6 +117,8 @@ struct EnrollmentWindow: View {
                     show("FortiClient already manages this Mac on this EMS.")
                 case "held-by-forticlient":
                     show("Not enrolled: FortiClient on this Mac is registered with this EMS, and the EMS keeps one registration per Mac. Quit FortiClient (including its EMS agent) or remove its EMS connection, then try again.", error: true)
+                case "other-uid":
+                    show("Not enrolled: Fortino is registered with this EMS under another endpoint UID than the profile presents (debug UID). Open EMS Setup to remove that registration first.", error: true)
                 case "existing-registration":
                     show("Fortino already has a registration for this EMS, made with other deployment settings. It keeps using it.")
                 case "registered":

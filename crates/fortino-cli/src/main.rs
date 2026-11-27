@@ -79,6 +79,13 @@ enum Cmd {
         /// EMS server, `host` or `host:port` (default port 8013).
         server: String,
     },
+    /// Remove this Mac's registration with an EMS server: the EMS deletes the device record,
+    /// and the approval, connection key and profiles stay. For a registration made under
+    /// another endpoint UID than the profiles now present (state `other-uid`).
+    EmsDeregister {
+        /// EMS server, `host` or `host:port` (default port 8013).
+        server: String,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -394,7 +401,36 @@ async fn run(cli: Cli) -> CmdResult {
         Cmd::EmsRegister { server } => ems_register(&client, &server, json).await,
         Cmd::EmsKey(k) => ems_key(&client, k, json).await,
         Cmd::EmsLeave { server } => ems_leave(&client, &server, json).await,
+        Cmd::EmsDeregister { server } => ems_deregister(&client, &server, json).await,
     }
+}
+
+async fn ems_deregister(c: &Client, server: &str, json: bool) -> CmdResult {
+    let server = parse_ems(server)?;
+    let v: serde_json::Value = c
+        .call(
+            fortino_core::proto::method::EMS_DEREGISTER,
+            &serde_json::json!({"server": server.to_string()}),
+        )
+        .await?;
+    if json {
+        print_json(&v);
+        return Ok(());
+    }
+    println!(
+        "{}",
+        match v["status"].as_str().unwrap_or("unknown") {
+            "deregistered" => {
+                "The EMS removed this Mac's device record. Register again with: fortino ems-register <server>"
+            }
+            "none" => "Fortino has no registration with this EMS on this Mac.",
+            "approval-required" => {
+                "This EMS server isn't approved on this Mac, so Fortino can't reach it to deregister."
+            }
+            other => other,
+        }
+    );
+    Ok(())
 }
 
 async fn ems_leave(c: &Client, server: &str, json: bool) -> CmdResult {
@@ -506,6 +542,9 @@ fn ems_next_step(state: &str) -> Option<&'static str> {
             "FortiClient holds this Mac's registration with this EMS (one per Mac): disconnect it in FortiClient (Zero Trust Telemetry, Disconnect) or uninstall FortiClient, then fortino ems-register <server>"
         }
         "quarantined" => "your IT administrator quarantined this Mac on the EMS",
+        "other-uid" => {
+            "Fortino's registration with this EMS was made under another endpoint UID than the profiles now present (debug UID): fortino ems-deregister <server> removes it, or set the debug UID back"
+        }
         _ => return None,
     })
 }
@@ -539,6 +578,14 @@ async fn ems_status(c: &Client, server: &str, json: bool) -> CmdResult {
     }
     if v["key"].as_bool() == Some(true) {
         println!("Key:        saved");
+    }
+    if v["debugUid"].as_bool() == Some(true) {
+        println!("Debug UID:  the profiles present a debug endpoint UID, not this Mac's own");
+    }
+    match v["registeredDebugUid"].as_bool() {
+        Some(true) => println!("Registered: under a debug UID"),
+        Some(false) => println!("Registered: under this Mac's own UID"),
+        None => {}
     }
     if let Some(t) = v["lastKeepalive"].as_u64() {
         println!("Check-in:   unix {t}");

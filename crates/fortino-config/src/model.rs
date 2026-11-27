@@ -366,8 +366,9 @@ pub const MAX_DEBUG_KEY_LEN: usize = 64;
 /// Longest debug SYSINFO value accepted.
 pub const MAX_DEBUG_VALUE_LEN: usize = 4096;
 
-/// Validates the debug SYSINFO overrides: bounded count, `[A-Z0-9_]` keys, and values with no
-/// control characters. Never inspects or echoes a value.
+/// Validates the debug SYSINFO overrides: bounded count, `[A-Z0-9_]` keys, values with no
+/// control characters, and a `UID` (the endpoint UID, not a SYSINFO field) that is a UID: 32
+/// hex digits, dashes allowed. Never echoes a value.
 fn validate_debug_overrides(m: &BTreeMap<String, String>) -> Result<(), FieldError> {
     if m.len() > MAX_DEBUG_OVERRIDES {
         return Err(FieldError::new("debugEmsSysinfo", "too_many"));
@@ -386,8 +387,17 @@ fn validate_debug_overrides(m: &BTreeMap<String, String>) -> Result<(), FieldErr
         if v.len() > MAX_DEBUG_VALUE_LEN || v.bytes().any(|b| matches!(b, b'\n' | b'\r' | b'\0')) {
             return Err(FieldError::new("debugEmsSysinfo", "invalid_value"));
         }
+        if k == "UID" && !is_uid(v) {
+            return Err(FieldError::new("debugEmsSysinfo", "invalid_uid"));
+        }
     }
     Ok(())
+}
+
+/// An endpoint UID: 32 hex digits once surrounding spaces and dashes are removed.
+fn is_uid(v: &str) -> bool {
+    let hex: Vec<u8> = v.trim().bytes().filter(|b| *b != b'-').collect();
+    hex.len() == 32 && hex.iter().all(u8::is_ascii_hexdigit)
 }
 
 /// Normalizes a profile name: trim, Unicode NFC, reject control characters and empty names.
@@ -651,6 +661,20 @@ mod tests {
         // Newlines in a value are rejected (they'd break SYSINFO framing).
         let bad_val = BTreeMap::from([("OSVER".to_string(), "a\nb".to_string())]);
         assert_eq!(with(bad_val).unwrap_err().code, "invalid_value");
+        // A UID must be one: 32 hex digits, with or without dashes, in either case.
+        for (uid, ok) in [
+            ("277963E3DEAC437E9BB2B91DE1C49AFE", true),
+            ("277963e3-deac-437e-9bb2-b91de1c49afe", true),
+            ("277963E3DEAC437E9BB2B91DE1C49AF", false),
+            ("277963E3DEAC437E9BB2B91DE1C49AFG", false),
+            ("", false),
+        ] {
+            let m = BTreeMap::from([("UID".to_string(), uid.to_string())]);
+            match with(m) {
+                Ok(_) => assert!(ok, "{uid}"),
+                Err(e) => assert!(!ok && e.code == "invalid_uid", "{uid}"),
+            }
+        }
         // Empty map is the default and serializes away.
         let j = serde_json::to_string(&base).unwrap();
         assert!(!j.contains("debugEmsSysinfo"));

@@ -11,10 +11,23 @@
 //! An `OSVER` override also applies to host verification ([`host_facts`]), so the rule results
 //! describe the same OS the EMS was told about.
 //!
+//! Two keys set the identity the agent presents rather than a single reported value
+//! ([`identity`]): `UID` changes the endpoint UID in every message header, and `COM_SN` the
+//! hardware serial, each with its derived fields, so a maintainer can present a staging EMS a
+//! fresh or a different device identity.
+//!
+//! A registration records the debug UID it was made under (`Registration::debug_uid`). One made
+//! under another UID than an attempt presents is neither used nor replaced (`other-uid`) until
+//! it is deregistered, so changing the UID never leaves a device record behind on the EMS
+//! unnoticed. Status ([`uid`] in `EmsWorkers::status_with`) applies the same rule as connect.
+//!
 //! Everything debug lives here and behind the `debug_ems_sysinfo` profile field, so removing the
 //! feature is a clean delete: this module, that field, the two [`apply`] call sites and the
-//! [`host_facts`] call site in [`crate::agent`], and `EmsWorkers::enroll_with` with the daemon's
-//! lookup of a profile's overrides for an explicit registration.
+//! [`host_facts`] call site in [`crate::agent`], the [`identity`] call site in `Ctx::agent`
+//! (`crate::service`), the [`uid`] call sites in `EmsWorkers::status_with` and
+//! `EmsWorkers::spawn`, `EmsWorkers::enroll_with` and `status_with` with the daemon's lookup of
+//! a profile's overrides for an explicit registration and for `ems.status`, and the
+//! `debug_uid` field with the `other-uid` state it feeds.
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -35,6 +48,54 @@ pub fn host_facts<'a>(facts: &'a Facts, overrides: &BTreeMap<String, String>) ->
         os_version: os.clone(),
         ..facts.clone()
     })
+}
+
+/// Resolves the identity an EMS attempt presents from debug overrides: the endpoint UID text to
+/// use, the facts to report, and the SYSINFO overrides with the identity-only keys removed.
+///
+/// Two override keys set identity instead of one reported value:
+///
+/// - `UID` replaces the endpoint UID carried in every EMS message header (and, through the
+///   registration it makes, the tunnel's `FCTUID`, so the gateway can still tie the tunnel to the
+///   EMS record), and the platform UUID that `USER_SID` and the `FCT_SN` fallback derive from. It
+///   is not a SYSINFO field, so it is removed from the returned overrides.
+/// - `COM_SN` replaces the hardware serial, so `COM_SN`, `FCT_SN` and anything else derived from
+///   the serial describe one device. It is a real SYSINFO field, so it stays in the returned
+///   overrides, where [`apply`] sets it too.
+///
+/// Both are absent in normal use; each one present logs a warning. `uid` is whatever the attempt
+/// would otherwise use (`[ems] uid` or the platform UUID); the `UID` override takes precedence.
+pub fn identity(
+    uid: Option<String>,
+    facts: Facts,
+    overrides: &BTreeMap<String, String>,
+) -> (Option<String>, Facts, BTreeMap<String, String>) {
+    let mut uid = uid;
+    let mut facts = facts;
+    let mut sysinfo = overrides.clone();
+    if let Some(u) = sysinfo.remove("UID") {
+        tracing::warn!(
+            "DEBUG EMS overrides active: presenting a debug endpoint UID to the EMS, not this Mac's"
+        );
+        facts.platform_uuid = Some(u.clone());
+        uid = Some(u);
+    }
+    if let Some(sn) = overrides.get("COM_SN") {
+        tracing::warn!(
+            "DEBUG EMS overrides active: presenting a debug hardware serial to the EMS, not this Mac's"
+        );
+        facts.serial = Some(sn.clone());
+    }
+    (uid, facts, sysinfo)
+}
+
+/// The endpoint UID a `UID` override presents in place of this device's own, if one is set
+/// (see [`identity`]). `None` also for a value that isn't a UID; profile validation refuses
+/// those.
+pub fn uid(overrides: &BTreeMap<String, String>) -> Option<fortino_proto_ems::ids::Uid> {
+    overrides
+        .get("UID")
+        .and_then(|u| fortino_proto_ems::ids::Uid::parse(u).ok())
 }
 
 /// Returns `sysinfo` with `overrides` applied: an entry whose key already exists replaces that
@@ -125,6 +186,46 @@ mod tests {
         let h = host_facts(&f, &ov);
         assert_eq!(h.os_version, "macOS 15.8.3");
         assert_eq!(h.hostname, "h");
+    }
+
+    #[test]
+    fn identity_overrides_uid_and_serial() {
+        let base = Facts {
+            platform_uuid: Some("REAL-UUID".into()),
+            serial: Some("REALSERIAL".into()),
+            ..Facts::default()
+        };
+
+        // No identity keys: uid, facts and the SYSINFO overrides pass through untouched.
+        let mut ov = BTreeMap::new();
+        ov.insert("OSVER".to_string(), "macOS 26.1.0".to_string());
+        let (uid, facts, sysinfo) = identity(Some("BASE".into()), base.clone(), &ov);
+        assert_eq!(uid.as_deref(), Some("BASE"));
+        assert_eq!(facts.platform_uuid.as_deref(), Some("REAL-UUID"));
+        assert_eq!(facts.serial.as_deref(), Some("REALSERIAL"));
+        assert_eq!(sysinfo, ov);
+
+        // UID wins over the base uid, feeds the platform UUID, and leaves the SYSINFO map; COM_SN
+        // feeds the serial and stays in the SYSINFO map.
+        ov.insert("UID".to_string(), "DEBUGUID".to_string());
+        ov.insert("COM_SN".to_string(), "SYNTH00001".to_string());
+        let (uid, facts, sysinfo) = identity(Some("BASE".into()), base, &ov);
+        assert_eq!(uid.as_deref(), Some("DEBUGUID"));
+        assert_eq!(facts.platform_uuid.as_deref(), Some("DEBUGUID"));
+        assert_eq!(facts.serial.as_deref(), Some("SYNTH00001"));
+        assert_eq!(
+            sysinfo.get("UID"),
+            None,
+            "UID is a header field, not SYSINFO"
+        );
+        assert_eq!(
+            sysinfo.get("COM_SN").map(String::as_str),
+            Some("SYNTH00001")
+        );
+        assert_eq!(
+            sysinfo.get("OSVER").map(String::as_str),
+            Some("macOS 26.1.0")
+        );
     }
 
     #[test]

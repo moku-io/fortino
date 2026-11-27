@@ -144,8 +144,10 @@ pub struct EmsWorkers {
     settings: Arc<Settings>,
     facts: FactsSource,
     forticlient: FortiClientSource,
-    /// This device's UID, for gateways that ask for it (`/remote/info` `0x80`) whether or not
-    /// the profile names an EMS: the gateway asks for the endpoint, not for an EMS identity.
+    /// This device's own UID (platform UUID or `[ems] uid`): what tells its registrations from
+    /// another device's, and what gateways that ask for one (`/remote/info` `0x80`) get whether
+    /// or not the profile names an EMS (the gateway asks for the endpoint, not for an EMS
+    /// identity). A profile's debug `UID` override presents another in its place.
     device_uid: Option<String>,
     /// Connect EMS exchanges here instead of resolving (tests).
     pub connect_override: Option<std::net::SocketAddr>,
@@ -258,6 +260,7 @@ impl EmsWorkers {
         match ctx.prepare(install_uid).await?.0 {
             Prepared::Deferred(_) => Ok(("managed-by-forticlient", false)),
             Prepared::HeldByForticlient => Ok(("held-by-forticlient", false)),
+            Prepared::OtherUid => Ok(("other-uid", false)),
             Prepared::Agent(Some(_)) => {
                 let record = Store::open(&ctx.settings.state_dir)?
                     .load(&server_key(&ctx.server))?
@@ -277,10 +280,24 @@ impl EmsWorkers {
     /// This device's registration state with `server`, from local records only: no network
     /// exchange, nothing created. Reveals no serial, UID or keys.
     pub fn status(&self, server: &EmsServer) -> Result<EmsStatusInfo, Error> {
+        self.status_with(server, &std::collections::BTreeMap::new())
+    }
+
+    /// [`Self::status`] as an attempt with these debug overrides sees it (see
+    /// [`crate::debug_override`]): a debug `UID` decides, as on connect, which registration and
+    /// which FortiClient registration count as this device's.
+    pub fn status_with(
+        &self,
+        server: &EmsServer,
+        overrides: &std::collections::BTreeMap<String, String>,
+    ) -> Result<EmsStatusInfo, Error> {
         let Some(settings) = self.server_settings(server) else {
             return Ok(EmsStatusInfo::bare(EmsState::Unconfigured));
         };
-        let mut info = self.registration_status(server)?;
+        let debug_uid = crate::debug_override::uid(overrides)
+            .filter(|u| self.device_uid.as_deref() != Some(u.as_str()));
+        let mut info = self.registration_status(server, debug_uid.as_ref())?;
+        info.debug_uid = debug_uid.is_some();
         info.key = settings.key_file.is_some()
             || Store::open(&self.settings.state_dir)?
                 .load_key(&server_key(server))?
@@ -291,10 +308,17 @@ impl EmsWorkers {
         Ok(info)
     }
 
-    fn registration_status(&self, server: &EmsServer) -> Result<EmsStatusInfo, Error> {
+    fn registration_status(
+        &self,
+        server: &EmsServer,
+        debug_uid: Option<&Uid>,
+    ) -> Result<EmsStatusInfo, Error> {
         // The same rules as a connect: FortiClient's registration is used only when it has
-        // this device's UID; under another UID it still holds this Mac's place on the EMS.
-        let uid = self.device_uid.as_deref().and_then(|u| Uid::parse(u).ok());
+        // the UID this device presents; under another UID it still holds this Mac's place on
+        // the EMS.
+        let uid = debug_uid
+            .cloned()
+            .or_else(|| self.device_uid.as_deref().and_then(|u| Uid::parse(u).ok()));
         // As in a connect: FortiClient is on this EMS if it uses this address, or if its serial
         // is the one Fortino's own registration with this server holds (the EMS reached by
         // another name or address). Local records only: no PROBE here.
@@ -317,6 +341,15 @@ impl EmsWorkers {
         let Some(r) = record else {
             return Ok(EmsStatusInfo::bare(EmsState::NotRegistered));
         };
+        // As in a connect: a registration made under another UID than this device presents now
+        // is neither used nor replaced.
+        let presented = uid.as_ref().map(Uid::as_str);
+        if presented.is_some_and(|u| r.presented_uid(self.device_uid.as_deref().unwrap_or(u)) != u)
+        {
+            let mut info = EmsStatusInfo::bare(EmsState::OtherUid);
+            info.registered_debug_uid = Some(r.debug_uid.is_some());
+            return Ok(info);
+        }
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
@@ -327,6 +360,8 @@ impl EmsWorkers {
             rules: Some(r.host_rules.content.is_some()),
             key: false,
             refusal: None,
+            debug_uid: false,
+            registered_debug_uid: None,
         })
     }
 
@@ -339,7 +374,10 @@ impl EmsWorkers {
     ) -> Result<Option<crate::store::Registration>, Error> {
         Ok(store
             .load(&server_key(server))?
-            .filter(|r| r.device_uid.is_none() || r.device_uid == self.device_uid))
+            .filter(|r| match &self.device_uid {
+                Some(d) => r.made_by(d),
+                None => r.device_uid.is_none(),
+            }))
     }
 
     /// Saves the connection key the user gave for `server` (`Some`), or removes it (`None`).
@@ -395,11 +433,11 @@ impl EmsWorkers {
         let name = server_key(server);
         let store = Store::open(&self.settings.state_dir)?;
         let mut left = Left::default();
-        if self.own_registration(&store, server)?.is_some() {
+        if let Some(reg) = self.own_registration(&store, server)? {
             match self.server_settings(server) {
                 Some(settings) => {
                     let ctx = self.context(server.clone(), settings, Default::default());
-                    match ctx.deregister().await {
+                    match ctx.deregister(&reg).await {
                         Ok(()) => left.deregistered = true,
                         Err(e) => {
                             tracing::warn!(ems = %server, error = %e, "the EMS kept this device's record");
@@ -422,6 +460,28 @@ impl EmsWorkers {
         Ok(left)
     }
 
+    /// Removes this device's registration with `server`, whatever UID it was made under, and
+    /// keeps everything else (approval, connection key, profiles): the way out when it was made
+    /// under another UID than this device presents now. The EMS is asked to delete the device
+    /// record first; the local record goes only once it has, so a record the EMS kept is never
+    /// forgotten here. Refused while FortiClient's agent uses the same record. Returns
+    /// `deregistered`, `none` (nothing to remove) or `approval-required`.
+    pub async fn deregister(&self, server: &EmsServer) -> Result<&'static str, Error> {
+        let _guard = self.registration_lock.lock().await;
+        let store = Store::open(&self.settings.state_dir)?;
+        let Some(reg) = self.own_registration(&store, server)? else {
+            return Ok("none");
+        };
+        let Some(settings) = self.server_settings(server) else {
+            return Ok("approval-required");
+        };
+        self.context(server.clone(), settings, Default::default())
+            .deregister(&reg)
+            .await?;
+        tracing::info!(ems = %server, "deregistered from EMS");
+        Ok("deregistered")
+    }
+
     /// Defers to an installed FortiClient's EMS agent where it manages the same device on the
     /// same EMS (see [`crate::forticlient`]).
     pub fn with_forticlient(mut self, source: FortiClientSource) -> Self {
@@ -440,6 +500,10 @@ pub enum EmsState {
     /// FortiClient's agent is registered with this EMS under another device UID. The EMS
     /// keeps one registration per Mac, so Fortino neither registers nor uses FortiClient's.
     HeldByForticlient,
+    /// Fortino's registration with this EMS was made under another endpoint UID than this
+    /// device presents now (a debug `UID` override was set, changed or removed since). It is
+    /// neither used nor replaced until it is deregistered.
+    OtherUid,
     /// No registration with this EMS.
     NotRegistered,
     /// Registered, with a recent keepalive.
@@ -457,6 +521,7 @@ impl EmsState {
             Self::Unconfigured => "unconfigured",
             Self::ManagedByForticlient => "managed-by-forticlient",
             Self::HeldByForticlient => "held-by-forticlient",
+            Self::OtherUid => "other-uid",
             Self::NotRegistered => "not-registered",
             Self::Registered => "registered",
             Self::Stale => "stale",
@@ -482,6 +547,11 @@ pub struct EmsStatusInfo {
     pub key: bool,
     /// Why the EMS refused this device's last registration, while it is not registered.
     pub refusal: Option<Refusal>,
+    /// Debug only: the profiles for this server present a debug `UID` instead of this device's.
+    pub debug_uid: bool,
+    /// With [`EmsState::OtherUid`]: whether the registration was made under a debug UID (else
+    /// under this device's own).
+    pub registered_debug_uid: Option<bool>,
 }
 
 impl EmsStatusInfo {
@@ -493,6 +563,8 @@ impl EmsStatusInfo {
             rules: None,
             key: false,
             refusal: None,
+            debug_uid: false,
+            registered_debug_uid: None,
         }
     }
 }
@@ -602,6 +674,9 @@ enum Prepared {
     /// FortiClient's agent is registered with this EMS under another UID: no identity, and
     /// nothing sent to the EMS.
     HeldByForticlient,
+    /// Fortino is registered with this EMS under another UID than this attempt presents: no
+    /// identity, and nothing sent to the EMS.
+    OtherUid,
 }
 
 /// One attempt's EMS context.
@@ -640,19 +715,29 @@ impl Ctx {
             .facts()
             .await
             .ok_or_else(|| Error::Store("host facts unavailable".into()))?;
-        let uid_text = self
+        let base_uid = self
             .settings
             .uid
             .clone()
-            .or_else(|| facts.platform_uuid.clone())
-            .ok_or_else(|| Error::Store("no endpoint UID".into()))?;
-        let uid = Uid::parse(&uid_text).map_err(|_| Error::Store("invalid endpoint UID".into()))?;
+            .or_else(|| facts.platform_uuid.clone());
+        let device_uid = base_uid
+            .as_deref()
+            .ok_or_else(|| Error::Store("no endpoint UID".into()))
+            .and_then(|u| Uid::parse(u).map_err(|_| Error::Store("invalid endpoint UID".into())))?;
+        // Debug only: a `UID` / `COM_SN` override presents a staging EMS a different identity,
+        // and drops `UID` from the SYSINFO overrides (it is a header field, not SYSINFO).
+        let (uid_text, facts, overrides) =
+            crate::debug_override::identity(base_uid, facts, &self.overrides);
+        let uid_text = uid_text.ok_or_else(|| Error::Store("no endpoint UID".into()))?;
+        let uid = Uid::parse(&uid_text)
+            .map_err(|_| Error::Store("invalid endpoint UID in the debug parameters".into()))?;
         Ok(Agent {
             compat: self.settings.compat.clone(),
             facts,
             uid,
+            device_uid,
             store: Store::open(&self.settings.state_dir)?,
-            overrides: self.overrides.clone(),
+            overrides,
         })
     }
 
@@ -710,7 +795,9 @@ impl Ctx {
         if fc.uses_address(&self.server) {
             return Ok(true);
         }
-        if let Some(r) = agent.registration(conn)? {
+        // Any of this device's registrations with this server names its serial, whatever UID
+        // it was made under.
+        if let Some(r) = agent.own_registration(conn)? {
             return Ok(r.serial == fc_serial.as_str());
         }
         match agent.probe(conn).await {
@@ -765,6 +852,13 @@ impl Ctx {
                 }
             }
         }
+        if agent.other_uid_registration(&conn)?.is_some() {
+            tracing::warn!(
+                ems = %self.server,
+                "Fortino is registered with this EMS under another endpoint UID than this attempt presents (debug UID); it neither uses nor replaces that registration"
+            );
+            return Ok((Prepared::OtherUid, agent.uid.clone()));
+        }
         if agent.registration(&conn)?.is_none() {
             if !self.server_settings.register {
                 tracing::warn!(
@@ -795,21 +889,22 @@ impl Ctx {
         ))
     }
 
-    /// Deregisters Fortino's own registration. Refused when FortiClient's agent uses the same
-    /// device record (same UID on this EMS): removing it would remove FortiClient's too.
-    async fn deregister(&self) -> Result<(), Error> {
+    /// Deregisters `reg`, one of this device's registrations, under the UID the EMS knows it
+    /// by. Refused when FortiClient's agent uses the same device record (same UID on this
+    /// EMS): removing it would remove FortiClient's too.
+    async fn deregister(&self, reg: &crate::store::Registration) -> Result<(), Error> {
         let agent = self.agent().await?;
         let conn = self.connection()?;
+        let uid = Uid::parse(&reg.uid)
+            .map_err(|_| Error::Store("stored endpoint UID is invalid".into()))?;
         if let Some(fc) = self.forticlient_state().await {
-            if fc.active_with(&agent.uid)
-                && self.forticlient_on_this_ems(&agent, &conn, &fc).await?
-            {
+            if fc.active_with(&uid) && self.forticlient_on_this_ems(&agent, &conn, &fc).await? {
                 return Err(Error::Refused(
                     "FortiClient's EMS agent uses the same device record".into(),
                 ));
             }
         }
-        agent.deregister(&conn).await
+        agent.deregister_record(&conn, reg).await
     }
 
     /// Keepalives and host checks while the tunnel is up.
@@ -958,6 +1053,10 @@ const UNAPPROVED_HINT: &str = "Fortino can't register with this profile's EMS se
 /// Added when FortiClient's agent holds this Mac's registration with the profile's EMS.
 const FORTICLIENT_HOLDS_HINT: &str = "FortiClient on this Mac is registered with this EMS, and the EMS keeps one registration per Mac. Open EMS Setup to choose: disconnect FortiClient from the EMS, remove FortiClient, or use FortiClient for this VPN.";
 
+/// Added when Fortino's registration with the profile's EMS was made under another UID than
+/// the profile presents now.
+const OTHER_UID_HINT: &str = "Fortino is registered with this EMS under another endpoint UID than this profile now presents (its debug UID changed), so it presented no registration. Open EMS Setup to remove that registration, or set the profile's debug UID back.";
+
 /// Appends `hint` to a termination caused by a missing EMS serial.
 fn annotate(ev: &mut WorkerEvent, hint: Option<&str>) {
     if let (WorkerEvent::Terminated(t), Some(hint)) = (ev, hint) {
@@ -1006,6 +1105,7 @@ fn termination(e: &Error) -> Termination {
             ErrorCode::UnsupportedPolicy
         }
         Error::Protocol(_) | Error::NotRegistered | Error::Store(_) => ErrorCode::BackendFailure,
+        Error::OtherUid => ErrorCode::UnsupportedPolicy,
     };
     let mut message: String = format!("EMS: {e}").chars().take(200).collect();
     if matches!(e, Error::KeyRefused(_)) {
@@ -1024,7 +1124,10 @@ const KEY_HINT: &str = "Enter the connection key from your IT administrator in E
 impl WorkerFactory for EmsWorkers {
     fn spawn(&self, mut cfg: WorkerConfig) -> WorkerHandle {
         if cfg.fct_uid.is_none() {
-            cfg.fct_uid = self.device_uid.clone();
+            // A profile with a debug `UID` presents it to the gateway too.
+            cfg.fct_uid = crate::debug_override::uid(&cfg.debug_ems_sysinfo)
+                .map(|u| u.to_string())
+                .or_else(|| self.device_uid.clone());
         }
         let Some(server) = cfg.endpoint.ems.clone() else {
             return self.inner.spawn(cfg);
@@ -1075,6 +1178,12 @@ impl WorkerFactory for EmsWorkers {
                     cfg.fct_uid = Some(uid.to_string());
                     keep_alive = false;
                     hint = Some(FORTICLIENT_HOLDS_HINT.to_owned());
+                }
+                Ok((Prepared::OtherUid, uid)) => {
+                    cfg.ems = None;
+                    cfg.fct_uid = Some(uid.to_string());
+                    keep_alive = false;
+                    hint = Some(OTHER_UID_HINT.to_owned());
                 }
                 Err(e) => {
                     tracing::warn!(ems = %ctx.server, error = %e, "EMS step failed");
@@ -1211,6 +1320,7 @@ mod status_tests {
             install_uid: None,
             uid: "0A1B2C3D4E5F60718293A4B5C6D7E8F9".into(),
             device_uid: None,
+            debug_uid: None,
             serial: "FCTEMS0000000001".into(),
             host: "ems.test".into(),
             tenant: None,

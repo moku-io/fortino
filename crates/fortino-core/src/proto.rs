@@ -31,6 +31,8 @@ pub mod method {
     pub const EMS_SET_KEY: &str = "ems.setKey";
     /// Leave an EMS no profile uses: deregister, and forget its registration, key and approval.
     pub const EMS_LEAVE: &str = "ems.leave";
+    /// Remove this machine's registration with one EMS, keeping its approval and key.
+    pub const EMS_DEREGISTER: &str = "ems.deregister";
     /// List the caller's profiles.
     pub const PROFILE_LIST: &str = "profile.list";
     /// Fetch one profile by ID or name.
