@@ -97,8 +97,9 @@ fn log_sysinfo(request: &str, sysinfo: &SysInfo) {
     tracing::debug!(request, values = %text, "EMS SYSINFO sent");
 }
 
-/// Longest reply value shown by [`log_reply`].
-const REPLY_VALUE_LOGGED: usize = 64;
+/// Longest reply value shown by [`log_reply`]: enough for `REG` (status, serial, host, VDOM,
+/// intervals) and URLs.
+const REPLY_VALUE_LOGGED: usize = 256;
 
 /// Whether [`log_reply`] may show a reply field's value: short values of fields that are not
 /// pushed objects, certificates or credentials. The others show their length only.
@@ -181,8 +182,16 @@ impl Agent {
         }
     }
 
-    fn header(&self, uid: &Uid, local: Ipv4Addr, reg: Option<&Registration>) -> Header {
+    /// The header of one `request`, logged at debug level with the address it reports.
+    fn header(
+        &self,
+        request: &str,
+        uid: &Uid,
+        local: Ipv4Addr,
+        reg: Option<&Registration>,
+    ) -> Header {
         let (ip, mac) = self.address(local);
+        self.log_request(request, uid, reg, local, ip, mac);
         Header {
             uid: uid.clone(),
             version: self.compat.version.clone(),
@@ -213,13 +222,18 @@ impl Agent {
     }
 
     /// Logs, at debug level, the identity a request presents in its header: the endpoint UID
-    /// (`FCTUID`) and where it comes from, the EMS serial and VDOM it names, and the address
-    /// reported for this Mac.
-    fn log_request(&self, request: &str, uid: &Uid, reg: Option<&Registration>) {
-        if !tracing::enabled!(tracing::Level::DEBUG) {
-            return;
-        }
-        let (ip, mac) = self.address(Ipv4Addr::UNSPECIFIED);
+    /// (`FCTUID`) and where it comes from, the EMS serial and VDOM it names, and the `IP` and
+    /// `MAC` it reports, with the local address that reached the EMS (`local_ip`): they differ
+    /// when the default route is a tunnel, and then the reported interface may have no MAC.
+    fn log_request(
+        &self,
+        request: &str,
+        uid: &Uid,
+        reg: Option<&Registration>,
+        local: Ipv4Addr,
+        ip: Ipv4Addr,
+        mac: Mac,
+    ) {
         tracing::debug!(
             request,
             uid = %uid,
@@ -230,6 +244,7 @@ impl Agent {
             quarantined = reg.is_some_and(|r| r.quarantined),
             ip = %ip,
             mac = %mac,
+            local_ip = %local,
             version = %self.compat.version,
             caps = self.compat.caps,
             "EMS request"
@@ -267,11 +282,10 @@ impl Agent {
 
     /// PROBE: checks that the server is an EMS and reads its serial. Registers nothing.
     pub async fn probe(&self, conn: &Connection) -> Result<ProbeReply, Error> {
-        self.log_request("probe", &self.uid, None);
         let reply = conn
             .exchange(|ip| {
                 message::encode(
-                    &self.header(&self.uid, ip, None),
+                    &self.header("probe", &self.uid, ip, None),
                     Kind::Probe,
                     &message::probe(),
                 )
@@ -298,10 +312,13 @@ impl Agent {
         let sysinfo = crate::debug_override::apply(sysinfo, &self.overrides);
         log_sysinfo("register", &sysinfo);
         let body = message::register(&sysinfo, key)?;
-        self.log_request("register", &self.uid, None);
         let reply = conn
             .exchange(|ip| {
-                message::encode(&self.header(&self.uid, ip, None), Kind::Register, &body)
+                message::encode(
+                    &self.header("register", &self.uid, ip, None),
+                    Kind::Register,
+                    &body,
+                )
             })
             .await?;
         log_reply("register", &reply);
@@ -402,18 +419,22 @@ impl Agent {
             &sysinfo,
         );
         let body = message::keepalive(&sysinfo, &User::default())?;
-        self.log_request(
-            if full {
-                "keepalive (full)"
-            } else {
-                "keepalive"
-            },
-            &uid,
-            Some(&reg),
-        );
         let reply = conn
             .exchange(|ip| {
-                message::encode(&self.header(&uid, ip, Some(&reg)), Kind::Keepalive, &body)
+                message::encode(
+                    &self.header(
+                        if full {
+                            "keepalive (full)"
+                        } else {
+                            "keepalive"
+                        },
+                        &uid,
+                        ip,
+                        Some(&reg),
+                    ),
+                    Kind::Keepalive,
+                    &body,
+                )
             })
             .await?;
         log_reply("keepalive", &reply);
@@ -473,11 +494,11 @@ impl Agent {
         let serial = EmsSerial::parse(&reg.serial)
             .map_err(|_| Error::Store("stored serial is invalid".into()))?;
         let nwifs = fortino_proto_ems::sysinfo::nwifs(&report::interfaces(&self.facts));
-        self.log_request("tag", &uid, Some(&reg));
         tracing::debug!(rules = %rules, nwifs = %nwifs, "EMS host-verification report");
         let reply = conn
             .exchange(|local| {
                 let (ip, mac) = self.address(local);
+                self.log_request("tag", &uid, Some(&reg), local, ip, mac);
                 message::encode_tag(&TagRequest {
                     uid: uid.clone(),
                     version: self.compat.version.clone(),
@@ -565,10 +586,13 @@ impl Agent {
         }
         let uid = self.uid_for(reg)?;
         let body = message::deregister(&self.facts.hostname, &uid)?;
-        self.log_request("deregister", &uid, Some(reg));
         let reply = conn
             .exchange(|ip| {
-                message::encode(&self.header(&uid, ip, Some(reg)), Kind::Keepalive, &body)
+                message::encode(
+                    &self.header("deregister", &uid, ip, Some(reg)),
+                    Kind::Keepalive,
+                    &body,
+                )
             })
             .await?;
         log_reply("deregister", &reply);
@@ -713,7 +737,9 @@ mod tests {
         assert!(!shown_reply_value("ONNET", "x"));
         assert!(!shown_reply_value("CERT_REVOKE", "1"));
         assert!(!shown_reply_value("SOME_TOKEN", "x"));
-        assert!(!shown_reply_value("WF_PAGE_URL", &"u".repeat(65)));
+        assert!(shown_reply_value("REG", &"r".repeat(76)));
+        assert!(shown_reply_value("WF_PAGE_URL", &"u".repeat(84)));
+        assert!(!shown_reply_value("WF_PAGE_URL", &"u".repeat(257)));
     }
 
     /// The debug log names where the presented UID comes from.

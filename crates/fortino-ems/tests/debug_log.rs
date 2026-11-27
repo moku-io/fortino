@@ -110,6 +110,8 @@ async fn sysinfo_is_logged_at_debug_without_the_connection_key() {
     for l in &requests {
         assert!(l.contains("uid=0A1B2C3D4E5F60718293A4B5C6D7E8F9"), "{l}");
         assert!(l.contains("uid_source=\"device\""), "{l}");
+        // The address the header reports, and the local address that reached the EMS.
+        assert!(l.contains("ip=127.0.0.1 mac=aa-00-00-00-00-01 local_ip=127.0.0.1"), "{l}");
     }
     // Every reply is logged, with short values shown and pushed objects only sized.
     let replies: Vec<&str> = log.lines().filter(|l| l.contains("EMS reply")).collect();
