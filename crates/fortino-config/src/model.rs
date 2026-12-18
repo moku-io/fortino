@@ -324,6 +324,11 @@ pub struct ProfileSpec {
         deserialize_with = "unique_keys"
     )]
     pub debug_ems_sysinfo: BTreeMap<String, String>,
+    /// Set for a WireGuard profile: `endpoint` is then the peer's UDP address, `username_hint`
+    /// this device's public key, and the saved password its private key (see
+    /// [`crate::wireguard`]). `None` is a FortiGate SSL VPN profile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wireguard: Option<crate::wireguard::WireGuardSpec>,
 }
 
 /// Deserializes a map, refusing a key given twice: serde would keep the last one silently,
@@ -454,6 +459,7 @@ impl ProfileSpec {
             save_password: false,
             trust_id: default_trust(),
             debug_ems_sysinfo: BTreeMap::new(),
+            wireguard: None,
         }
     }
 
@@ -489,10 +495,36 @@ impl ProfileSpec {
             return Err(FieldError::new("trustId", "invalid_trust_id"));
         }
         validate_debug_overrides(&self.debug_ems_sysinfo)?;
+        let mut ip_policy = self.ip_policy;
+        let mut wireguard = None;
+        if let Some(wg) = self.wireguard {
+            // Settings only a FortiGate has.
+            if self.endpoint.realm.is_some() {
+                return Err(FieldError::new("endpoint.realm", "not_for_wireguard"));
+            }
+            if self.endpoint.ems.is_some() {
+                return Err(FieldError::new("endpoint.ems", "not_for_wireguard"));
+            }
+            if !self.debug_ems_sysinfo.is_empty() {
+                return Err(FieldError::new("debugEmsSysinfo", "not_for_wireguard"));
+            }
+            let own_key = username_hint
+                .as_deref()
+                .and_then(|u| u.parse::<crate::wireguard::WgPublicKey>().ok());
+            if own_key.is_none() {
+                return Err(FieldError::new("usernameHint", "invalid_key"));
+            }
+            let wg = wg.validate()?;
+            // The allowed IPs decide the scope; the field only reports it.
+            ip_policy = wg.ip_policy();
+            wireguard = Some(wg);
+        }
         Ok(Self {
             name,
             description,
             username_hint,
+            ip_policy,
+            wireguard,
             ..self
         })
     }

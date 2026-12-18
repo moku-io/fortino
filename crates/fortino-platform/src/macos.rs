@@ -1,4 +1,4 @@
-//! macOS [`NetPlatform`] built on the system tools `route`, `scutil` and `pfctl`.
+//! macOS [`NetPlatform`] built on the system tools `route`, `netstat` and `scutil`.
 //!
 //! **Status: unverified on a live tunnel.** The command lines below have been checked only by
 //! unit tests and, for the read-only route lookup, against this Mac's output. Applying them
@@ -10,10 +10,13 @@
 //! - DNS: one SystemConfiguration dynamic-store key per change under
 //!   `State:/Network/Service/org.fortino.*/DNS` (`ServerAddresses`,
 //!   `SupplementalMatchDomains`). Revert removes only that key.
-//! - IPv6 block: a pf anchor below `com.apple/` (evaluated by the stock `/etc/pf.conf`) with
-//!   `block drop quick inet6`, loopback excepted. pf is switched on with a reference
-//!   (`pfctl -E`), whose token is journaled and released on revert (`pfctl -X`): pf stays on
-//!   while another program holds its own reference, and nobody else's is switched off.
+//! - IPv6 block: reject routes for `::/1` and `8000::/1`, which win over any default route
+//!   without replacing it, so programs get "unreachable" at once and use IPv4. pf isn't used:
+//!   other security software replaces its main ruleset, which silently drops the block.
+//!   More specific routes still apply: the local network (on-link and site prefixes,
+//!   link-local, multicast) keeps IPv6.
+//!   UNVERIFIED: a program that binds its sockets to one interface may still reach that
+//!   interface's own default route. The same holds for the IPv4 full tunnel.
 //!
 //! PPP creates its own interface and address, so [`NetPlatform::create_tun`] is unsupported.
 
@@ -25,7 +28,9 @@ use crate::{
     IpNet, NetChange, NetPlatform, PlatformError, Result, Route, RouteVia, TunDevice, Undo,
 };
 
-/// pf anchor holding the IPv6 block.
+/// The two halves of the IPv6 address space, rejected while IPv6 is blocked.
+const IPV6_HALVES: [&str; 2] = ["::/1", "8000::/1"];
+/// pf anchor earlier versions kept the IPv6 block in; only their journals still name it.
 pub const PF_ANCHOR: &str = "com.apple/250.Fortino";
 /// Why full-tunnel DNS is refused, and what the user can do about it.
 const FULL_TUNNEL_DNS: &str = "Full IPv4 with the gateway's DNS servers isn't supported on macOS yet; set this profile's DNS to this Mac's DNS";
@@ -138,6 +143,66 @@ impl<R: Runner> MacNet<R> {
         }
     }
 
+    fn ipv6_table(&mut self) -> Result<String> {
+        let out = self.run(NETSTAT, &[s("-rn"), s("-f"), s("inet6")], None)?;
+        if out.ok {
+            Ok(out.stdout)
+        } else {
+            Err(PlatformError::Other(format!(
+                "{NETSTAT} failed: {}",
+                out.stderr.trim()
+            )))
+        }
+    }
+
+    /// Adds the reject routes. A route to the same half that isn't ours belongs to another VPN
+    /// carrying IPv6: it is left alone and the block refused.
+    fn block_ipv6(&mut self) -> Result<()> {
+        let before = self.ipv6_table()?;
+        if IPV6_HALVES
+            .iter()
+            .any(|h| half_route(&before, h) == Some(false))
+        {
+            return Err(PlatformError::Other(
+                "another VPN is routing IPv6, so it can't be blocked; disconnect that VPN first"
+                    .into(),
+            ));
+        }
+        for half in IPV6_HALVES {
+            if half_route(&before, half).is_none() {
+                self.must(ROUTE, &reject_args("add", half), None)?;
+            }
+        }
+        // Read the table back: never report a block that isn't there.
+        let after = self.ipv6_table()?;
+        if IPV6_HALVES
+            .iter()
+            .all(|h| half_route(&after, h) == Some(true))
+        {
+            Ok(())
+        } else {
+            Err(PlatformError::Other("IPv6 could not be blocked".into()))
+        }
+    }
+
+    /// Removes the reject routes that are still ours.
+    fn unblock_ipv6(&mut self) -> Result<()> {
+        let table = self.ipv6_table()?;
+        for half in IPV6_HALVES {
+            if half_route(&table, half) != Some(true) {
+                continue;
+            }
+            let out = self.run(ROUTE, &reject_args("delete", half), None)?;
+            if !out.ok && !out.stderr.contains("not in table") {
+                return Err(PlatformError::Other(format!(
+                    "{ROUTE} delete failed: {}",
+                    out.stderr.trim()
+                )));
+            }
+        }
+        Ok(())
+    }
+
     fn pf_enabled(&mut self) -> Result<bool> {
         let out = self.run(PFCTL, &["-s".into(), "info".into()], None)?;
         Ok(out
@@ -219,6 +284,23 @@ fn pinned(table: &str, addr: IpAddr, gateway: IpAddr) -> bool {
     })
 }
 
+/// `route` arguments that add or delete the reject route for one half of IPv6.
+fn reject_args(verb: &str, half: &str) -> Vec<String> {
+    ["-n", verb, "-inet6", half, "::1", "-reject"]
+        .map(s)
+        .to_vec()
+}
+
+/// The route to exactly `half` in `netstat -rn -f inet6` output: `None` without one, else
+/// whether it is our reject route (next hop loopback, flag `R`).
+fn half_route(table: &str, half: &str) -> Option<bool> {
+    table.lines().find_map(|l| {
+        let mut f = l.split_whitespace();
+        let (dest, gateway, flags) = (f.next()?, f.next()?, f.next()?);
+        (dest == half).then(|| gateway == "::1" && flags.contains('R'))
+    })
+}
+
 /// The address to look a route up by: one inside it. route(8) reads a bare network address
 /// whose host part is zero as a classful network, so `route get 172.16.0.0` doesn't find
 /// 172.16.0.0/12, nor `0.0.0.0` the 0.0.0.0/1 half of a full tunnel.
@@ -229,16 +311,6 @@ fn probe_addr(dest: &IpNet) -> IpAddr {
         }
         a => a,
     }
-}
-
-/// The reference token `pfctl -E` reports ("Token : 1234…").
-fn pf_token(out: &str) -> Option<String> {
-    out.lines()
-        .filter_map(|l| l.trim().strip_prefix("Token"))
-        .filter_map(|r| r.trim_start().strip_prefix(':'))
-        .map(str::trim)
-        .find(|t| !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit()))
-        .map(str::to_owned)
 }
 
 fn dns_key(suffix: &str) -> String {
@@ -277,9 +349,6 @@ pub fn scutil_set(
     out
 }
 
-/// pf rules for the IPv6 block.
-pub const PF_RULES: &str = "pass quick on lo0 inet6 all\nblock drop quick inet6 all\n";
-
 fn safe_token(t: &str) -> bool {
     !t.is_empty()
         && t.bytes()
@@ -307,7 +376,7 @@ impl<R: Runner> NetPlatform for MacNet<R> {
                 domain: domain.clone(),
                 previous: None,
             },
-            NetChange::BlockIpv6 => Undo::ReleasePf { token: None },
+            NetChange::BlockIpv6 => Undo::DelIpv6Reject,
             NetChange::AddAddress { .. } | NetChange::SetMtu { .. } | NetChange::LinkUp { .. } => {
                 return Err(PlatformError::Unsupported(
                     "PPP configures the interface itself".into(),
@@ -337,10 +406,7 @@ impl<R: Runner> NetPlatform for MacNet<R> {
                     )))
                 }
             }
-            NetChange::BlockIpv6 => {
-                let mut undo = Undo::ReleasePf { token: None };
-                self.apply_recorded(change, &mut undo)
-            }
+            NetChange::BlockIpv6 => self.block_ipv6(),
             NetChange::AddAddress { .. } | NetChange::SetMtu { .. } | NetChange::LinkUp { .. } => {
                 Err(PlatformError::Unsupported(
                     "PPP configures the interface itself".into(),
@@ -425,6 +491,7 @@ impl<R: Runner> NetPlatform for MacNet<R> {
                 let key = dns_key(&format!("split.{domain}"));
                 self.must(SCUTIL, &[], Some(&format!("remove {key}\nquit\n")))
             }
+            Undo::DelIpv6Reject => self.unblock_ipv6(),
             Undo::UnblockIpv6 | Undo::UnblockIpv6Pf { .. } => {
                 self.must(PFCTL, &[s("-a"), s(PF_ANCHOR), s("-F"), s("rules")], None)?;
                 // pf may be off already (it is after a reboot), and stopping it again fails
@@ -454,36 +521,6 @@ impl<R: Runner> NetPlatform for MacNet<R> {
             }
             Undo::DelAddress { .. } | Undo::RestoreMtu { .. } => Ok(()),
         }
-    }
-
-    fn apply_recorded(&mut self, change: &NetChange, undo: &mut Undo) -> Result<()> {
-        let NetChange::BlockIpv6 = change else {
-            return self.apply(change);
-        };
-        self.must(
-            PFCTL,
-            &[s("-a"), s(PF_ANCHOR), s("-f"), s("-")],
-            Some(PF_RULES),
-        )?;
-        let out = self.run(PFCTL, &[s("-E")], None)?;
-        let token = pf_token(&out.stdout).or_else(|| pf_token(&out.stderr));
-        if !out.ok || token.is_none() {
-            return Err(PlatformError::Other(format!(
-                "{PFCTL} -E failed: {}",
-                out.stderr.trim()
-            )));
-        }
-        *undo = Undo::ReleasePf { token };
-        // The block lives in an anchor below `com.apple/`, which only a main ruleset that
-        // evaluates `anchor "com.apple/*"` (the stock /etc/pf.conf) reaches. Without it IPv6
-        // would leak while the app says it is blocked; the reference is released on revert.
-        let rules = self.run(PFCTL, &[s("-s"), s("rules")], None)?;
-        if !rules.stdout.contains("anchor \"com.apple/*\"") {
-            return Err(PlatformError::Unsupported(
-                "pf's main ruleset doesn't evaluate Apple's anchors (/etc/pf.conf was replaced), so IPv6 can't be blocked".into(),
-            ));
-        }
-        Ok(())
     }
 
     fn route_to(&mut self, dst: IpAddr) -> Result<Option<RouteVia>> {
@@ -686,7 +723,7 @@ mod tests {
     }
 
     #[test]
-    fn split_dns_and_ipv6_block() {
+    fn split_dns() {
         let mut m = MacNet::with_runner(Rec::default());
         let c = NetChange::AddSplitDns {
             domain: "corp.example".into(),
@@ -713,53 +750,83 @@ mod tests {
         assert!(m.apply(&c).is_err());
     }
 
-    /// pf is switched on with a reference of our own and only that reference is released, so
-    /// another program's pf rules stay on, and theirs can't switch our block off. The token is
-    /// journaled, so a rollback after a crash releases it too.
-    #[test]
-    fn ipv6_block_takes_and_releases_a_pf_reference() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut j = crate::journal::Journaled::open(
-            MacNet::with_runner(Rec::default()),
-            dir.path().join("j.json"),
-        )
-        .unwrap();
-        j.platform().runner().replies.push_back(ok("")); // load the anchor
-        j.platform().runner().replies.push_back(CmdOutput {
-            ok: true,
-            stdout: String::new(),
-            stderr: "pf enabled\nToken : 13445936287406718347\n".into(),
-        });
-        j.platform().runner().replies.push_back(ok(
-            "scrub-anchor \"com.apple/*\" all fragment reassemble\nanchor \"com.apple/*\" all\n",
-        ));
-        j.apply(&NetChange::BlockIpv6).unwrap();
-        let journal = std::fs::read_to_string(dir.path().join("j.json")).unwrap();
-        assert!(journal.contains("13445936287406718347"), "{journal}");
+    const V6_PLAIN: &str = "Destination  Gateway  Flags  Netif Expire\ndefault  fe80::1%en0  UGcg  en0\n2001:db8:1::/64  link#15  UC  en0\n";
+    const V6_BLOCKED: &str =
+        "default  fe80::1%en0  UGcg  en0\n::/1  ::1  UGRSc  lo0\n8000::/1  ::1  UGRSc  lo0\n";
+    const V6_OTHER_VPN: &str = "::/1  utun5  USc  utun5\n8000::/1  utun5  USc  utun5\n";
 
-        // After a crash: the new process releases exactly that reference.
-        let mut j = crate::journal::Journaled::open(
-            MacNet::with_runner(Rec::default()),
-            dir.path().join("j.json"),
-        )
-        .unwrap();
-        j.recover().unwrap();
+    /// Reject routes are added and read back, and after a crash the next process removes
+    /// exactly those. pf is never touched.
+    #[test]
+    fn ipv6_block_is_two_reject_routes() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = || {
+            crate::journal::Journaled::open(
+                MacNet::with_runner(Rec::default()),
+                dir.path().join("j.json"),
+            )
+            .unwrap()
+        };
+        let mut j = open();
+        let replies = [ok(V6_PLAIN), ok(""), ok(""), ok(V6_BLOCKED)];
+        j.platform().runner().replies.extend(replies);
+        j.apply(&NetChange::BlockIpv6).unwrap();
         assert_eq!(
             j.platform().runner().calls,
             [
-                "/sbin/pfctl -a com.apple/250.Fortino -F rules",
-                "/sbin/pfctl -X 13445936287406718347",
+                "/usr/sbin/netstat -rn -f inet6",
+                "/sbin/route -n add -inet6 ::/1 ::1 -reject",
+                "/sbin/route -n add -inet6 8000::/1 ::1 -reject",
+                "/usr/sbin/netstat -rn -f inet6",
             ]
         );
-        assert!(
-            !j.platform()
-                .runner()
-                .calls
-                .iter()
-                .any(|c| c.ends_with(" -d"))
-        );
 
-        // A token pf no longer knows (after a reboot) is nothing left to release.
+        let mut j = open();
+        j.platform().runner().replies.push_back(ok(V6_BLOCKED));
+        assert_eq!(j.recover().unwrap(), 1);
+        assert_eq!(
+            j.platform().runner().calls,
+            [
+                "/usr/sbin/netstat -rn -f inet6",
+                "/sbin/route -n delete -inet6 ::/1 ::1 -reject",
+                "/sbin/route -n delete -inet6 8000::/1 ::1 -reject",
+            ]
+        );
+    }
+
+    /// Another VPN's IPv6 routes are neither replaced nor removed, and routes that are gone
+    /// (after a reboot) leave nothing to undo.
+    #[test]
+    fn ipv6_block_leaves_other_routes_alone() {
+        let mut m = MacNet::with_runner(Rec::default());
+        m.runner().replies.push_back(ok(V6_OTHER_VPN));
+        let e = m.apply(&NetChange::BlockIpv6).unwrap_err();
+        assert!(e.to_string().contains("another VPN"), "{e}");
+        for table in [V6_OTHER_VPN, V6_PLAIN] {
+            m.runner().replies.push_back(ok(table));
+            m.revert(&Undo::DelIpv6Reject).unwrap();
+        }
+        assert!(!m.runner().calls.iter().any(|c| c.contains("/sbin/route")));
+    }
+
+    /// A block the routing table doesn't show is an error, and a half-made one is undone.
+    #[test]
+    fn ipv6_block_is_never_claimed_without_its_routes() {
+        let mut m = MacNet::with_runner(Rec::default());
+        let replies = [ok(V6_PLAIN), ok(""), ok(""), ok(V6_PLAIN)];
+        m.runner().replies.extend(replies);
+        assert!(m.apply(&NetChange::BlockIpv6).is_err());
+
+        m.runner().calls.clear();
+        m.runner().replies.push_back(ok("::/1  ::1  UGRSc  lo0\n"));
+        m.revert(&Undo::DelIpv6Reject).unwrap();
+        assert_eq!(m.runner().calls.len(), 2);
+    }
+
+    /// A journal an earlier version left behind still releases its pf anchor and reference;
+    /// a token pf no longer knows (after a reboot) is nothing left to release.
+    #[test]
+    fn an_earlier_versions_pf_block_is_released() {
         let mut m = MacNet::with_runner(Rec::default());
         m.runner().replies.push_back(ok(""));
         m.runner().replies.push_back(CmdOutput {
@@ -768,29 +835,15 @@ mod tests {
             stderr: "pfctl: DIOCSTOPREF: Invalid argument\n".into(),
         });
         m.revert(&Undo::ReleasePf {
-            token: Some("1".into()),
+            token: Some("42".into()),
         })
         .unwrap();
-    }
-
-    /// A main ruleset that doesn't evaluate Apple's anchors (pf.conf replaced by another
-    /// firewall) can't carry the block: refused, and the reference taken is released.
-    #[test]
-    fn ipv6_block_needs_the_anchor_to_be_evaluated() {
-        let mut m = MacNet::with_runner(Rec::default());
-        let mut undo = m.prepare(&NetChange::BlockIpv6).unwrap();
-        m.runner().replies.push_back(ok(""));
-        m.runner().replies.push_back(ok("Token : 42\n"));
-        m.runner().replies.push_back(ok("block drop all\n"));
-        let e = m
-            .apply_recorded(&NetChange::BlockIpv6, &mut undo)
-            .unwrap_err();
-        assert!(matches!(e, PlatformError::Unsupported(_)), "{e}");
         assert_eq!(
-            undo,
-            Undo::ReleasePf {
-                token: Some("42".into())
-            }
+            m.runner().calls,
+            [
+                "/sbin/pfctl -a com.apple/250.Fortino -F rules",
+                "/sbin/pfctl -X 42",
+            ]
         );
     }
 

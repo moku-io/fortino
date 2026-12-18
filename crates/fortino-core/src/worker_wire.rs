@@ -67,6 +67,9 @@ pub enum DaemonMsg {
         /// This device's `FCTUID`, sent to the gateway only if it asks (`0x80`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         fct_uid: Option<String>,
+        /// WireGuard settings: the worker then runs a WireGuard tunnel to `host:port`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        wireguard: Option<Box<fortino_config::WireGuardSpec>>,
     },
     /// Answer to a challenge. `value` is secret.
     Respond {

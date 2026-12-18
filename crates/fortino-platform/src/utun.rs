@@ -5,7 +5,7 @@
 use std::io;
 use std::sync::Arc;
 
-use fortino_platform::{BoxFut, PacketIo, TunDevice};
+use crate::{BoxFut, PacketIo, TunDevice};
 use tun_rs::{AsyncDevice, DeviceBuilder};
 
 use crate::device::{DeviceFactory, LinkParams};

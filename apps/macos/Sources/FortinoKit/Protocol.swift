@@ -54,6 +54,19 @@ public enum DnsMode: String, Codable, CaseIterable, Identifiable {
     }
 }
 
+/// WireGuard settings of a profile, from its imported configuration. The private key is not
+/// here: it is in the login keychain, as the profile's saved password.
+public struct WireGuardSpec: Codable, Equatable {
+    public var peerPublicKey: String
+    public var address: String
+    public var allowedIps: [String]
+    public var dnsServers: [String]?
+    public var dnsDomains: [String]?
+    public var persistentKeepalive: Int?
+    public var mtu: Int?
+    public var presharedKey: Bool?
+}
+
 public struct ProfileSpec: Codable, Equatable {
     public var name: String
     public var description: String?
@@ -73,6 +86,9 @@ public struct ProfileSpec: Codable, Equatable {
     /// the whole feature deletes cleanly. (Synthesized Codable omits a `nil` optional, matching
     /// the daemon's `skip_serializing_if`.)
     public var debugEmsSysinfo: [String: String]?
+    /// Set for a WireGuard profile; `usernameHint` is then this Mac's public key. Must survive
+    /// an edit: without it the profile would become an SSL VPN one.
+    public var wireguard: WireGuardSpec?
 
     public init(name: String, endpoint: Endpoint) {
         self.name = name
@@ -85,6 +101,7 @@ public struct ProfileSpec: Codable, Equatable {
         self.savePassword = nil
         self.trustId = "system"
         self.debugEmsSysinfo = nil
+        self.wireguard = nil
     }
 }
 

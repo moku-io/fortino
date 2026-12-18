@@ -25,7 +25,8 @@ pub fn to_forticlient_xml<'a>(profiles: impl IntoIterator<Item = &'a ProfileSpec
          \x20     </options>\n\
          \x20     <connections>\n",
     );
-    for p in profiles {
+    // FortiClient has no WireGuard connections.
+    for p in profiles.into_iter().filter(|p| p.wireguard.is_none()) {
         let e = &p.endpoint;
         let mut server = format!("{}:{}", e.host, e.port);
         if let Some(r) = &e.realm {

@@ -37,7 +37,7 @@ snapshot() {
     { netstat -rn -f inet | awk 'NR>4 && $3 !~ /[WL]/ && $2 !~ /^link#/ {print $1,$2,$3,$4}' | sort
       echo 'list State:/Network/Service/.*/DNS' | scutil
       pfctl -s info 2>/dev/null | awk '/^Status:/ {print $1, $2}'
-      pfctl -a com.apple/250.Fortino -s rules 2>/dev/null; } > "$1"
+      netstat -rn -f inet6 | awk '$1 == "::/1" || $1 == "8000::/1" {print $1,$2,$3}'; } > "$1"
 }
 field() { grep -i "^$1 *:" "$CREDS" | head -1 | cut -d: -f2- | sed 's/^ *//; s/ *$//'; }
 tunnel_if() { comm -13 "$W/utun.before" <(ifconfig -l | tr ' ' '\n' | grep '^utun' | sort) | head -1; }

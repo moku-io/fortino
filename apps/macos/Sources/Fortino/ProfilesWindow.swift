@@ -29,7 +29,9 @@ struct ProfilesWindow: View {
                     }
                     .tag(p.id)
                     .contextMenu {
-                        Button("Set EMS Server…") { model.setEmsServer(for: p.id) }
+                        if p.spec.wireguard == nil {
+                            Button("Set EMS Server…") { model.setEmsServer(for: p.id) }
+                        }
                     }
                 }
             }
@@ -52,10 +54,10 @@ struct ProfilesWindow: View {
                     ContentUnavailableCompat(
                         title: "No VPN Profiles",
                         symbol: "network.badge.shield.half.filled",
-                        message: "Add a profile for your FortiGate gateway, or import one from FortiClient."
+                        message: "Add a profile for your FortiGate gateway, or import one from FortiClient or a WireGuard configuration."
                     ) {
                         HStack {
-                            Button("Import from FortiClient…") { openWindow(id: "import") }
+                            Button("Import Profiles…") { openWindow(id: "import") }
                             Button("New Profile") { creating = true }
                                 .keyboardShortcut(.defaultAction)
                         }
@@ -72,9 +74,9 @@ struct ProfilesWindow: View {
                 // not to need its own toolbar button. ⌘N and ⇧⌘I are in the File menu.
                 Menu {
                     Button("New Profile") { creating = true }
-                    Button("Import from FortiClient…") { openWindow(id: "import") }
+                    Button("Import Profiles…") { openWindow(id: "import") }
                     Button("Export to FortiClient…") { Task { await model.exportProfiles() } }
-                        .disabled(model.profiles.isEmpty)
+                        .disabled(model.profiles.allSatisfy { $0.spec.wireguard != nil })
                 } label: {
                     Label("New Profile", systemImage: "plus")
                 } primaryAction: {
@@ -547,79 +549,11 @@ struct ProfileEditor: View {
             if let p = profile {
                 ConnectionSection(model: model, profile: p)
             }
-            Section("Gateway") {
-                HStack(alignment: .firstTextBaseline) {
-                    field("VPN gateway", text: $draft.host, key: "host", focus: .host,
-                          prompt: "vpn.example.org")
-                    TextField("Port", text: $draft.port)
-                        .frame(width: 70)
-                        .focused($focus, equals: .port)
-                        .onChange(of: draft.port) { _ in touched.insert("port") }
-                        .accessibilityLabel("VPN gateway port")
-                }
-                if let e = fieldError("port") { errorText(e) }
-                VStack(alignment: .leading, spacing: 2) {
-                    TextField("EMS server", text: $draft.ems, prompt: Text("ems.example.org:9016"))
-                        .focused($focus, equals: .ems)
-                        .onChange(of: draft.ems) { _ in touched.insert("ems") }
-                        .accessibilityLabel("EMS server")
-                    if let e = fieldError("ems") {
-                        errorText(e)
-                    } else {
-                        Text(draft.emsHint).font(.caption).foregroundStyle(.secondary)
-                    }
-                }
-                field("Realm", text: $draft.realm, key: "realm", focus: .realm, prompt: "Optional")
+            if let wg = profile?.spec.wireguard {
+                wireGuardSections(wg)
+            } else {
+                sslVpnSections
             }
-            Section {
-                field("Name", text: $draft.name, key: "name", focus: .name, prompt: "Required")
-                field("Username", text: $draft.username, key: "username", focus: .username,
-                      prompt: draft.savePassword ? "Required" : "Asked when connecting")
-                TextField("Description", text: $draft.description, prompt: Text("Optional"))
-                // A password is saved for one account, so the toggle waits for the username. It
-                // stays usable while on, so clearing the username can be resolved either way.
-                Toggle("Save password in Keychain", isOn: $draft.savePassword)
-                    .disabled(!draft.hasUsername && !draft.savePassword)
-                    .help(draft.hasUsername || draft.savePassword
-                          ? "" : "Enter the username you sign in with first")
-                if let p = profile, p.spec.savePassword == true, draft.savePassword {
-                    SavedPasswordRow(model: model, profile: p)
-                }
-            } header: {
-                Text("Account")
-            } footer: {
-                Group {
-                    if draft.savePassword {
-                        Text("Saved in your login keychain after you connect, and filled in next time. One-time codes are always asked for. Turning this off removes the saved password.")
-                    } else if !draft.hasUsername {
-                        Text("To save the password, enter the username you sign in with.")
-                    }
-                }
-                .font(.caption).foregroundStyle(.secondary)
-                .multilineTextAlignment(.leading)
-                .frame(maxWidth: .infinity, alignment: .leading)
-            }
-            Section {
-                Picker("Routing", selection: $draft.policy) {
-                    ForEach(IpPolicy.allCases) { Text($0.label).tag($0) }
-                }
-                Picker("DNS", selection: $draft.dns) {
-                    ForEach(DnsMode.allCases) { Text($0.label).tag($0) }
-                }
-            } header: {
-                Text("Network")
-            } footer: {
-                VStack(alignment: .leading, spacing: 4) {
-                    if draft.dns == .local {
-                        Text("This Mac's DNS answers every name. Names only the VPN's DNS knows won't resolve.")
-                    }
-                    Text("Server certificates are always verified. IPv6 traffic is never sent through the tunnel.")
-                }
-                .font(.caption).foregroundStyle(.secondary)
-                .multilineTextAlignment(.leading)
-                .frame(maxWidth: .infinity, alignment: .leading)
-            }
-            DebugOverridesBox(rows: $draft.debugOverrides)
         }
         .formStyle(.grouped)
         // Pinned below the form so Save stays in view however long the form grows.
@@ -642,6 +576,151 @@ struct ProfileEditor: View {
                 model.focusEmsFor = nil
             }
         }
+    }
+
+    /// A WireGuard profile: the peer's address, name and DNS choice can change here; keys and
+    /// routing come from the configuration file.
+    @ViewBuilder private func wireGuardSections(_ wg: WireGuardSpec) -> some View {
+        Section("Peer") {
+            HStack(alignment: .firstTextBaseline) {
+                field("Endpoint", text: $draft.host, key: "host", focus: .host, prompt: "vpn.example.org")
+                TextField("Port", text: $draft.port)
+                    .frame(width: 70)
+                    .focused($focus, equals: .port)
+                    .onChange(of: draft.port) { _ in touched.insert("port") }
+                    .accessibilityLabel("Endpoint port")
+            }
+            if let e = fieldError("port") { errorText(e) }
+            value("Public key", wg.peerPublicKey)
+            value("Allowed IPs", wg.allowedIps.joined(separator: ", "))
+            if let k = wg.persistentKeepalive { value("Keepalive", "Every \(k) seconds") }
+        }
+        Section {
+            field("Name", text: $draft.name, key: "name", focus: .name, prompt: "Required")
+            TextField("Description", text: $draft.description, prompt: Text("Optional"))
+            value("Address", wg.address)
+            value("Public key", draft.username)
+            LabeledContent("Private key") {
+                Text(privateKeySummary(wg)).foregroundStyle(.secondary)
+            }
+            .task(id: profile?.revision) {
+                if let p = profile { await model.refreshSavedPassword(p.id) }
+            }
+        } header: {
+            Text("This Mac")
+        } footer: {
+            footnote("To change the keys or the allowed IPs, import the configuration file again and choose Replace.")
+        }
+        Section {
+            if let s = wg.dnsServers, !s.isEmpty { value("DNS servers", s.joined(separator: ", ")) }
+            if let d = wg.dnsDomains, !d.isEmpty { value("DNS domains", d.joined(separator: ", ")) }
+            Picker("DNS", selection: $draft.dns) {
+                Text("From the configuration").tag(DnsMode.gateway)
+                Text(DnsMode.local.label).tag(DnsMode.local)
+            }
+        } header: {
+            Text("Network")
+        } footer: {
+            footnote(draft.policy == .fullIpv4
+                     ? "All IPv4 traffic goes through the tunnel. IPv6 is blocked while connected."
+                     : "Only the allowed IPs go through the tunnel. IPv6 traffic is never sent through it.")
+        }
+    }
+
+    private func privateKeySummary(_ wg: WireGuardSpec) -> String {
+        guard let p = profile, let s = model.savedPasswords[p.id] else { return "Checking…" }
+        if s.error != nil { return "Keychain unavailable" }
+        guard s.saved, !s.rejected, s.otherGateway != true else { return "Not in Keychain; asked when connecting" }
+        return wg.presharedKey == true ? "In Keychain, with the preshared key" : "In Keychain"
+    }
+
+    private func value(_ label: String, _ text: String) -> some View {
+        LabeledContent(label) {
+            Text(verbatim: text).textSelection(.enabled).multilineTextAlignment(.trailing)
+        }
+    }
+
+    private func footnote(_ text: String) -> some View {
+        Text(text)
+            .font(.caption).foregroundStyle(.secondary)
+            .multilineTextAlignment(.leading)
+            .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    @ViewBuilder private var sslVpnSections: some View {
+        Section("Gateway") {
+            HStack(alignment: .firstTextBaseline) {
+                field("VPN gateway", text: $draft.host, key: "host", focus: .host,
+                      prompt: "vpn.example.org")
+                TextField("Port", text: $draft.port)
+                    .frame(width: 70)
+                    .focused($focus, equals: .port)
+                    .onChange(of: draft.port) { _ in touched.insert("port") }
+                    .accessibilityLabel("VPN gateway port")
+            }
+            if let e = fieldError("port") { errorText(e) }
+            VStack(alignment: .leading, spacing: 2) {
+                TextField("EMS server", text: $draft.ems, prompt: Text("ems.example.org:9016"))
+                    .focused($focus, equals: .ems)
+                    .onChange(of: draft.ems) { _ in touched.insert("ems") }
+                    .accessibilityLabel("EMS server")
+                if let e = fieldError("ems") {
+                    errorText(e)
+                } else {
+                    Text(draft.emsHint).font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            field("Realm", text: $draft.realm, key: "realm", focus: .realm, prompt: "Optional")
+        }
+        Section {
+            field("Name", text: $draft.name, key: "name", focus: .name, prompt: "Required")
+            field("Username", text: $draft.username, key: "username", focus: .username,
+                  prompt: draft.savePassword ? "Required" : "Asked when connecting")
+            TextField("Description", text: $draft.description, prompt: Text("Optional"))
+            // A password is saved for one account, so the toggle waits for the username. It
+            // stays usable while on, so clearing the username can be resolved either way.
+            Toggle("Save password in Keychain", isOn: $draft.savePassword)
+                .disabled(!draft.hasUsername && !draft.savePassword)
+                .help(draft.hasUsername || draft.savePassword
+                      ? "" : "Enter the username you sign in with first")
+            if let p = profile, p.spec.savePassword == true, draft.savePassword {
+                SavedPasswordRow(model: model, profile: p)
+            }
+        } header: {
+            Text("Account")
+        } footer: {
+            Group {
+                if draft.savePassword {
+                    Text("Saved in your login keychain after you connect, and filled in next time. One-time codes are always asked for. Turning this off removes the saved password.")
+                } else if !draft.hasUsername {
+                    Text("To save the password, enter the username you sign in with.")
+                }
+            }
+            .font(.caption).foregroundStyle(.secondary)
+            .multilineTextAlignment(.leading)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        Section {
+            Picker("Routing", selection: $draft.policy) {
+                ForEach(IpPolicy.allCases) { Text($0.label).tag($0) }
+            }
+            Picker("DNS", selection: $draft.dns) {
+                ForEach(DnsMode.allCases) { Text($0.label).tag($0) }
+            }
+        } header: {
+            Text("Network")
+        } footer: {
+            VStack(alignment: .leading, spacing: 4) {
+                if draft.dns == .local {
+                    Text("This Mac's DNS answers every name. Names only the VPN's DNS knows won't resolve.")
+                }
+                Text("Server certificates are always verified. IPv6 traffic is never sent through the tunnel.")
+            }
+            .font(.caption).foregroundStyle(.secondary)
+            .multilineTextAlignment(.leading)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        DebugOverridesBox(rows: $draft.debugOverrides)
     }
 
     private var actionBar: some View {

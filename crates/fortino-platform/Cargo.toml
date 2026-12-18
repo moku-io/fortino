@@ -14,6 +14,10 @@ thiserror.workspace = true
 tracing.workspace = true
 tokio = { workspace = true, features = ["sync"] }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+# Creates the utun interface. Route management is disabled: the daemon owns routes.
+tun-rs = { version = "2.8.18", features = ["async_tokio"] }
+
 [dev-dependencies]
 tokio.workspace = true
 tempfile = "3"

@@ -5,11 +5,14 @@
 //!   **before** it is applied, and can be undone after a crash.
 //! - [`fake::FakeNet`] is an in-memory implementation for tests.
 
+pub mod device;
 pub mod facts;
 pub mod fake;
 pub mod journal;
 pub mod macos;
 mod types;
+#[cfg(target_os = "macos")]
+pub mod utun;
 
 use std::future::Future;
 use std::io;
@@ -92,13 +95,6 @@ pub trait NetPlatform: Send {
 
     /// Applies `change`.
     fn apply(&mut self, change: &NetChange) -> Result<()>;
-
-    /// Applies `change` and completes `undo` with what only applying reveals (a reference
-    /// token); the journal saves the completed undo.
-    fn apply_recorded(&mut self, change: &NetChange, undo: &mut Undo) -> Result<()> {
-        let _ = undo;
-        self.apply(change)
-    }
 
     /// Reverses a change. Must succeed (or be a no-op) when the change was never applied,
     /// was partly applied, or was already reverted.

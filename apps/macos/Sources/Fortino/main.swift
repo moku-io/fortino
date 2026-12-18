@@ -62,7 +62,7 @@ struct FortinoApp: App {
         .menuBarExtraStyle(.window)
 
         // Reached from the File menu and the Profiles window, so not listed in the Window menu.
-        Window("Import from FortiClient", id: "import") {
+        Window("Import Profiles", id: "import") {
             ImportWindow(model: model)
         }
         .defaultSize(width: 680, height: 640)
@@ -135,7 +135,7 @@ struct FortinoCommands: Commands {
                 show("profiles")
             }
             .keyboardShortcut("n")
-            Button("Import from FortiClient…") { show("import") }
+            Button("Import Profiles…") { show("import") }
                 .keyboardShortcut("i", modifiers: [.command, .shift])
             Button("Export to FortiClient…") { Task { await model.exportProfiles() } }
             Divider()

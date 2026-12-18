@@ -191,6 +191,20 @@ if let d0 = try? JSONEncoder().encode(spec),
     check(false, "save password encodes")
 }
 
+// WireGuard: the settings survive decoding and encoding, and SSL VPN profiles don't have them.
+let wgJson = #"{"name":"office","usernameHint":"k","endpoint":{"host":"wg.example.org","port":51820},"credentialMode":"password","ipPolicy":"split-ipv4","savePassword":true,"trustId":"system","wireguard":{"peerPublicKey":"p","address":"10.8.0.2","allowedIps":["10.8.0.0/24"],"presharedKey":true}}"#
+if let w = try? JSONDecoder().decode(ProfileSpec.self, from: Data(wgJson.utf8)),
+   let d = try? JSONEncoder().encode(w),
+   let o = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
+   let g = o["wireguard"] as? [String: Any],
+   let plain = try? JSONEncoder().encode(spec) {
+    check(g["allowedIps"] as? [String] == ["10.8.0.0/24"] && g["presharedKey"] as? Bool == true, "WireGuard settings round-trip")
+    check(g["mtu"] == nil && g["dnsServers"] == nil, "unset WireGuard settings omitted")
+    check(!String(decoding: plain, as: UTF8.self).contains("wireguard"), "SSL VPN profiles carry no WireGuard settings")
+} else {
+    check(false, "WireGuard profile decodes")
+}
+
 // Errors of the bundled CLI: with --json they come on standard output, notes on standard error.
 let cliError = Data(#"{"v":1,"error":{"code":"internal","message":"the login keychain: locked"}}"#.utf8)
 check(cliFailure(stdout: cliError, stderr: "fortino: note: something\n") == "the login keychain: locked",

@@ -183,7 +183,7 @@ pub enum NetChange {
         /// Resolvers for that domain.
         servers: Vec<IpAddr>,
     },
-    /// Drop all IPv6 traffic except on loopback, for IPv4-only tunnels.
+    /// Keep IPv6 traffic from leaving beside an IPv4-only tunnel.
     BlockIpv6,
 }
 
@@ -225,13 +225,15 @@ pub enum Undo {
     },
     /// Remove the IPv6 block.
     UnblockIpv6,
-    /// Remove the IPv6 block installed as a pf anchor; disable pf again if this change
+    /// Left by earlier versions: remove the IPv6 block installed as a pf anchor; disable pf again if this change
     /// enabled it.
     UnblockIpv6Pf {
         /// pf was disabled before the block and must be disabled again.
         disable_pf: bool,
     },
-    /// Remove the IPv6 block's pf anchor and release the pf reference taken for it, so pf
+    /// Remove the reject routes that block IPv6.
+    DelIpv6Reject,
+    /// Left by earlier versions: remove the IPv6 block's pf anchor and release the pf reference taken for it, so pf
     /// stays on exactly as long as someone else holds a reference.
     ReleasePf {
         /// The reference token (`pfctl -E`); `None` until the reference is taken.

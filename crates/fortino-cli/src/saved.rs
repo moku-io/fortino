@@ -12,8 +12,12 @@ use fortino_core::proto::ChallengeKind;
 use fortino_secret::{CredentialStore, SavedPassword, Secret, StoreError};
 
 /// The gateway a saved password belongs to: host, port and realm, which together say where
-/// the password is sent.
+/// the password is sent. A WireGuard private key is never sent anywhere: it belongs to the peer
+/// that knows it, whose address may change.
 pub fn gateway(spec: &ProfileSpec) -> String {
+    if let Some(wg) = &spec.wireguard {
+        return format!("wireguard:{}", wg.peer_public_key);
+    }
     let e = &spec.endpoint;
     match &e.realm {
         Some(r) => format!("{}:{}/{r}", e.host, e.port),

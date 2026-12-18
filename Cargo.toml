@@ -32,6 +32,7 @@ fortino-secret = { path = "crates/fortino-secret" }
 fortino-sslvpn = { path = "crates/fortino-sslvpn" }
 fortino-ems = { path = "crates/fortino-ems" }
 fortino-tls = { path = "crates/fortino-tls" }
+fortino-wireguard = { path = "crates/fortino-wireguard" }
 
 thiserror = "2"
 tracing = "0.1"
@@ -61,6 +62,10 @@ percent-encoding = "2"
 rand = "0.8"
 rusqlite = { version = "0.43", features = ["bundled", "fallible_uint"] }
 unicode-normalization = "0.1"
+# WireGuard protocol (Noise handshake, sessions, timers); sans-IO, no device or socket code.
+boringtun = { version = "0.7.1", default-features = false }
+# The version boringtun uses.
+x25519-dalek = { version = "2", features = ["static_secrets"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 
 [profile.release]

@@ -3,7 +3,7 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use fortino_config::import::Preview;
-use fortino_config::{DEFAULT_EMS_PORT, Profile};
+use fortino_config::{DEFAULT_EMS_PORT, Profile, ProfileSpec, WireGuardSpec};
 use fortino_core::proto::{State, Status};
 
 pub fn profile_table(ps: &[Profile]) {
@@ -22,6 +22,11 @@ pub fn profile_table(ps: &[Profile]) {
             .ems
             .as_ref()
             .map_or_else(|| "-".into(), ToString::to_string);
+        let ems = if p.spec.wireguard.is_some() {
+            "(WireGuard)".into()
+        } else {
+            ems
+        };
         println!("{:<24} {:<32} {:<8} {ems}", p.spec.name, gw, scope);
     }
 }
@@ -34,6 +39,10 @@ pub fn profile_details(p: &Profile) {
     println!("Revision:    {}", p.revision);
     if let Some(d) = &s.description {
         println!("Description: {d}");
+    }
+    if let Some(wg) = &s.wireguard {
+        wireguard_details(s, wg);
+        return;
     }
     println!("Gateway:     {}:{}", e.host, e.port);
     println!("Realm:       {}", e.realm.as_deref().unwrap_or("-"));
@@ -51,6 +60,47 @@ pub fn profile_details(p: &Profile) {
     println!("Scope:       {}", s.ip_policy.describe());
     println!("DNS:         {}", s.dns_mode.describe());
     println!("Trust:       {} (strict certificate checks)", s.trust_id);
+}
+
+fn wireguard_details(s: &ProfileSpec, wg: &WireGuardSpec) {
+    let list = |v: Vec<String>| {
+        if v.is_empty() {
+            "-".to_owned()
+        } else {
+            v.join(", ")
+        }
+    };
+    println!("Type:        WireGuard");
+    println!("Peer:        {}:{}", s.endpoint.host, s.endpoint.port);
+    println!("Peer key:    {}", wg.peer_public_key);
+    println!(
+        "Public key:  {} (this device)",
+        s.username_hint.as_deref().unwrap_or("-")
+    );
+    println!("Address:     {}", wg.address);
+    println!(
+        "Allowed IPs: {}",
+        list(wg.allowed_ips.iter().map(ToString::to_string).collect())
+    );
+    println!(
+        "DNS servers: {}",
+        list(wg.dns_servers.iter().map(ToString::to_string).collect())
+    );
+    println!("DNS domains: {}", list(wg.dns_domains.clone()));
+    if let Some(k) = wg.persistent_keepalive {
+        println!("Keepalive:   every {k}s");
+    }
+    if let Some(m) = wg.mtu {
+        println!("MTU:         {m}");
+    }
+    println!(
+        "Scope:       {}",
+        match s.ip_policy {
+            fortino_config::IpPolicy::SplitIpv4 => "split IPv4 (allowed IPs only)",
+            fortino_config::IpPolicy::FullIpv4 => "full IPv4 (IPv6 blocked while connected)",
+        }
+    );
+    println!("DNS:         {}", s.dns_mode.describe());
 }
 
 fn duration(secs: u64) -> String {

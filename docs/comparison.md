@@ -21,8 +21,9 @@ Fortino is still in development: the table shows **target** behaviour for Fortin
 | Per-domain split DNS | Yes (macOS controller) | Limited (two servers, one suffix) | Via vpnc-script | Yes |
 | User-chosen split tunnel: only the subnets you list go through the VPN, the rest of the Internet stays on the Mac's own connection | Planned (today: the gateway's routes) | Partial (`--set-routes=0`, then your own routes) | Via vpnc-script or vpn-slice | Set by the gateway or EMS administrator |
 | DNS choice per profile: the gateway's DNS, or keep the Mac's own (like FortiClient's `inherit_local_dns`) | Yes: the gateway's DNS for the domains it names, or the Mac's DNS for every name; VPN DNS for every name is planned | `--set-dns=0` | Via vpnc-script | One global option, not per profile |
-| IPv6 block during IPv4 tunnels | Yes (pf anchor, not yet live-tested) | No | Via script | Yes |
+| IPv6 block during IPv4 tunnels | Yes (reject routes, not yet live-tested) | No | Via script | Yes |
 | Network rollback after crash | Yes (write-ahead journal) | Partial | Script-dependent | Yes |
+| WireGuard | Experimental: one peer, IPv4, imported from a `wg-quick` file | No | No | No |
 | macOS app | Native SwiftUI menu bar | Third-party GUIs | OpenConnect-GUI | Yes |
 | Headless CLI | Yes (`fortino`) | Yes | Yes | Limited |
 | Security suite (AV, web filter, ZTNA…) | No (out of scope) | No | No | Paid editions |

@@ -504,6 +504,7 @@ async fn run() -> Result<(), String> {
         ems,
         fct_uid,
         debug_ems_sysinfo: Default::default(),
+        wireguard: None,
     });
 
     let started = std::time::Instant::now();

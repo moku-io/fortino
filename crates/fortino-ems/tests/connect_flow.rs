@@ -138,6 +138,7 @@ async fn start_fc(
         ems: None,
         fct_uid: None,
         debug_ems_sysinfo: Default::default(),
+        wireguard: None,
     });
     Rig {
         _gw: gw,
@@ -564,6 +565,7 @@ async fn device_uid_reaches_a_gateway_that_asks_even_without_ems() {
         ems: None,
         fct_uid: None,
         debug_ems_sysinfo: Default::default(),
+        wireguard: None,
     });
     let ems = ems::start(&EmsScenario::default()).await.unwrap();
     let mut r = Rig {
@@ -1232,6 +1234,7 @@ async fn connecting_with_another_uid_presents_nothing_and_says_why() {
             "UID".to_string(),
             DEBUG_UID.to_string(),
         )]),
+        wireguard: None,
     });
     match until_up_or_end(&mut r).await {
         WorkerEvent::Terminated(t) => {

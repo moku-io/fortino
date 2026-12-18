@@ -1,4 +1,5 @@
-//! The production tunnel worker: the native SSL VPN client behind the private worker channel
+//! The production tunnel worker: the native SSL VPN client, or the WireGuard one
+//! ([`fortino_wireguard`]) when the start frame has WireGuard settings, behind the private worker channel
 //! ([`fortino_core::worker_wire`]). `fortinod` starts it per attempt with the channel on stdin,
 //! either as `fortinod --worker` (installed app) or as the `fortino-sslvpn-worker` binary.
 //!
@@ -21,6 +22,7 @@ use fortino_core::worker_wire::{
 };
 use fortino_proto_sslvpn::identity::ClientIdentity;
 use fortino_secret::Secret;
+use fortino_wireguard::WireGuardWorker;
 use tokio::net::UnixStream;
 
 fn channel() -> io::Result<UnixStream> {
@@ -115,6 +117,7 @@ pub async fn run() -> io::Result<()> {
         ems_serial,
         ems_tenant,
         fct_uid,
+        wireguard,
     } = &start
     else {
         return Err(io::Error::other("expected start"));
@@ -123,21 +126,26 @@ pub async fn run() -> io::Result<()> {
     let v = WORKER_PROTOCOL_VERSION;
     let mut seq = 0u64;
 
-    let setup = (|| -> Result<(NativeWorker, WorkerConfig), String> {
-        let trust = trust_from(ca_file).map_err(|e| format!("trust: {e}"))?;
+    let setup = (|| -> Result<(Box<dyn WorkerFactory>, WorkerConfig), String> {
         let endpoint = Endpoint {
             host: host.parse().map_err(|e| format!("host: {e}"))?,
             port: *port,
             realm: realm.clone(),
             ems: None,
         };
-        Ok((
-            NativeWorker {
-                trust,
+        // WireGuard authenticates the peer by its key and has no certificate to trust.
+        let worker: Box<dyn WorkerFactory> = if wireguard.is_some() {
+            Box::new(WireGuardWorker::new(devices()))
+        } else {
+            Box::new(NativeWorker {
+                trust: trust_from(ca_file).map_err(|e| format!("trust: {e}"))?,
                 identity: ClientIdentity::forticlient(hostname()),
                 devices: devices(),
                 connect_override: None,
-            },
+            })
+        };
+        Ok((
+            worker,
             WorkerConfig {
                 attempt_id: attempt.clone(),
                 endpoint,
@@ -147,6 +155,7 @@ pub async fn run() -> io::Result<()> {
                 ems: ems_identity(ems_serial.as_deref(), ems_tenant.as_deref()),
                 fct_uid: fct_uid.clone(),
                 debug_ems_sysinfo: Default::default(),
+                wireguard: wireguard.as_deref().cloned(),
             },
         ))
     })();

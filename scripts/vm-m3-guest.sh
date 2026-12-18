@@ -1,6 +1,6 @@
 #!/bin/bash
 # Runs inside the disposable VM as root (called by scripts/vm-m3.sh). Milestone 3: validate the
-# native macOS network controller (route, scutil, pfctl) against a real tunnel. No EMS.
+# native macOS network controller (route, netstat, scutil) against a real tunnel. No EMS.
 # Output never includes secret values, host names or addresses of the deployment.
 set -uo pipefail
 B="/Volumes/My Shared Files/fortino"
@@ -20,9 +20,11 @@ start_daemon() {
 }
 phys() { route -n get default 2>/dev/null | awk '/interface:/ {print $2; exit}'; }
 tunif() { comm -13 "$W/if.before" <(ifconfig -l | tr ' ' '\n' | sort) | grep -E '^(utun|ppp)' | head -1; }
+# Reject routes for the two halves of IPv6.
+ipv6_block() { netstat -rn -f inet6 | grep -cE "^(::|8000::)/1 +::1 +[A-Za-z]*R"; }
 snapshot() {
     echo "default_iface=$(route -n get default 2>/dev/null | awk '/interface:/{print $2}')"
-    echo "pf_anchor_rules=$(pfctl -a com.apple/250.Fortino -sr 2>/dev/null | grep -c .)"
+    echo "ipv6_block_routes=$(ipv6_block)"
     echo "fortino_dns_keys=$(echo 'list State:/Network/Service/org.fortino.*/DNS' | scutil 2>/dev/null | grep -c subKey)"
     echo "dns_servers=$(scutil --dns 2>/dev/null | awk '/nameserver\[/{print $3}' | sort -u | tr '\n' ',')"
 }
@@ -76,7 +78,7 @@ check)
     fi
     PUB=$(route -n get 1.1.1.1 2>/dev/null | awk '/interface:/{print $2}')
     echo "A. unrelated public prefix off tunnel (split): $([[ "$PUB" != "$IF" ]] && echo yes || echo no)"
-    echo "A. IPv6 pf block active: $(pfctl -a com.apple/250.Fortino -sr 2>/dev/null | grep -qi 'block drop' && echo yes || echo no)"
+    echo "A. IPv6 block routes: $(ipv6_block) of 2"
     echo "A. IPv6 egress: $(ping6 -c1 -i1 2001:4860:4860::8888 >/dev/null 2>&1 && echo reachable || echo blocked)"
     URL=$(cat "$X/endpoint" 2>/dev/null)
     if [[ -n "$URL" ]]; then
@@ -98,13 +100,13 @@ teardown-check)
 recover)
     J="$W/state/net-journal.json"
     echo "C. journal entries before kill: $(python3 -c "import json;print(len(json.load(open('$J'))['entries']))" 2>/dev/null || echo '?')"
-    echo "C. our state present: tunnel_routes=$(netstat -rn -f inet | awk -v i="$(tunif)" '$NF==i' | wc -l | tr -d ' ') pf_rules=$(pfctl -a com.apple/250.Fortino -sr 2>/dev/null | grep -c .)"
+    echo "C. our state present: tunnel_routes=$(netstat -rn -f inet | awk -v i="$(tunif)" '$NF==i' | wc -l | tr -d ' ') ipv6_block_routes=$(ipv6_block)"
     pkill -9 -x fortinod 2>/dev/null; sleep 1
     pkill -9 -f fortino-sslvpn-worker 2>/dev/null; sleep 1
     start_daemon || exit 1
     sleep 2
     echo "C. journal entries after recover: $(python3 -c "import json;print(len(json.load(open('$J'))['entries']))" 2>/dev/null || echo '?')"
-    echo "C. pf rules after recover: $(pfctl -a com.apple/250.Fortino -sr 2>/dev/null | grep -c .)"
+    echo "C. IPv6 block routes after recover: $(ipv6_block)"
     echo "C. recover log:"; grep -iE "recover|reconcile|revert|cleanup" "$W/fortinod.log" | tail -6 | mask
     ;;
 dns-selftest)

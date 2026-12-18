@@ -35,6 +35,7 @@ section 'Capture time (UTC)' date -u
 section 'macOS version' sw_vers
 section 'Active IPv4/IPv6 paths' scutil --nwi
 section 'Interfaces (including tunnel and VM bridge state)' ifconfig -a
+# Fortino blocks IPv6 with reject routes: ::/1 and 8000::/1 via ::1, flag R.
 for family in inet inet6; do
     section "$family routing table" netstat -rn -f "$family"
     section "$family default route" route -n get "-$family" default
@@ -62,7 +63,6 @@ pf=(pfctl)
 if (( EUID != 0 )); then pf=(sudo -n pfctl); fi
 section 'Packet filter status' "${pf[@]}" -s info
 section 'Main packet filter rules and anchor references' "${pf[@]}" -s rules
-section 'Fortino IPv6 block rules and counters' "${pf[@]}" -a com.apple/250.Fortino -vvs rules
 
 gateway=$(bounded route -n get -inet default 2>/dev/null | awk '$1 == "gateway:" {print $2; exit}')
 if [[ $gateway =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then

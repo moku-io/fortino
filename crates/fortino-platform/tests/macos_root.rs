@@ -1,10 +1,10 @@
-//! Live tests of the macOS controller (`route`, `scutil`, `pfctl`). They change the host's
+//! Live tests of the macOS controller (`route`, `netstat`, `scutil`). They change the host's
 //! network state, so they run only as root, inside a virtual machine, with
 //! `FORTINO_VM_ROOT_TESTS=1`. Use `scripts/macos-vm-test.sh`, which runs them in a disposable
 //! Tart clone. Elsewhere every test returns early without doing anything.
 //!
 //! Each test uses `feth` fake-ethernet interfaces in place of the PPP interface, and checks
-//! that rollback (or crash recovery) restores the routing table, the resolver keys and pf.
+//! that rollback (or crash recovery) restores the routing table, the resolver keys and the IPv6 block, and that pf is left alone.
 #![cfg(target_os = "macos")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -131,6 +131,16 @@ struct Snapshot {
     dns: Vec<String>,
     pf: bool,
     anchor: String,
+    ipv6_block: Vec<String>,
+}
+
+/// The halves of IPv6 that have a route of their own.
+fn ipv6_halves() -> Vec<String> {
+    sh("netstat", &["-rn", "-f", "inet6"])
+        .lines()
+        .filter(|l| l.starts_with("::/1 ") || l.starts_with("8000::/1 "))
+        .map(|l| l.split_whitespace().take(3).collect::<Vec<_>>().join(" "))
+        .collect()
 }
 
 fn snapshot() -> Snapshot {
@@ -139,6 +149,7 @@ fn snapshot() -> Snapshot {
         dns: dns_keys(),
         pf: pf_enabled(),
         anchor: anchor_rules(),
+        ipv6_block: ipv6_halves(),
     }
 }
 
@@ -237,13 +248,8 @@ fn check_applied() {
         "{resolvers}"
     );
 
-    assert!(pf_enabled());
-    let rules = anchor_rules();
-    assert!(rules.contains("block drop quick inet6 all"), "{rules}");
-    // The stock ruleset must actually evaluate our anchor.
-    let main = sh("pfctl", &["-s", "rules"]);
-    assert!(main.contains("anchor \"com.apple/*\""), "{main}");
-    // Loopback IPv6 still works; other IPv6 is dropped.
+    assert_eq!(ipv6_halves().len(), 2, "{:?}", ipv6_halves());
+    // Loopback IPv6 still works; other IPv6 is rejected.
     assert!(run("ping6", &["-c", "1", "::1"], None).0);
     let (ok, out) = run("ping6", &["-c", "1", "-i", "1", "2001:db8::1"], None);
     assert!(!ok, "IPv6 left the host: {out}");
@@ -288,6 +294,25 @@ fn crash_recovery_restores_everything() {
     assert_eq!(j.recover().unwrap(), 0);
 }
 
+/// Security software replaces pf's main ruleset; the block must hold all the same.
+#[test]
+fn ipv6_block_survives_a_replaced_pf_ruleset() {
+    if !enabled() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut j = Journaled::open(MacNet::system(), dir.path().join("j.json")).unwrap();
+    let (ok, out) = run("pfctl", &["-f", "-"], Some("pass all\n"));
+    assert!(ok, "{out}");
+    let blocked = j.apply(&NetChange::BlockIpv6);
+    let halves = ipv6_halves();
+    j.rollback_all().unwrap();
+    must("pfctl", &["-f", "/etc/pf.conf"]);
+    blocked.unwrap();
+    assert_eq!(halves.len(), 2, "{halves:?}");
+    assert!(ipv6_halves().is_empty());
+}
+
 #[test]
 fn full_tunnel_dns_is_refused_without_changes() {
     if !enabled() {
@@ -308,29 +333,7 @@ fn full_tunnel_dns_is_refused_without_changes() {
     assert_eq!(snapshot(), before);
 }
 
-#[test]
-fn pf_left_enabled_when_it_was_enabled() {
-    if !enabled() {
-        return;
-    }
-    let was = pf_enabled();
-    // Another program holds a reference of its own.
-    let theirs = sh("pfctl", &["-E"])
-        .lines()
-        .find_map(|l| l.trim().strip_prefix("Token : ").map(str::to_owned))
-        .expect("pfctl -E prints a token");
-    let dir = tempfile::tempdir().unwrap();
-    let mut j = Journaled::open(MacNet::system(), dir.path().join("j.json")).unwrap();
-    j.apply(&NetChange::BlockIpv6).unwrap();
-    j.rollback_all().unwrap();
-    assert!(pf_enabled(), "the other reference keeps pf on");
-    assert_eq!(anchor_rules(), "");
-    // Releasing theirs returns pf to where it was: Fortino held no reference any more.
-    must("pfctl", &["-X", &theirs]);
-    assert_eq!(pf_enabled(), was);
-}
-
-/// A restart while connected: the next boot has no tunnel interface, pf off, no pin and no
+/// A restart while connected: the next boot has no tunnel interface, no reject routes, no pin and no
 /// resolver keys, but the journal still lists them all. Recovery must find nothing left to
 /// undo instead of failing (which would refuse every connect).
 #[test]
@@ -350,9 +353,9 @@ fn recovery_after_a_reboot_finds_nothing_left() {
     }
     // What a reboot leaves: none of it.
     let _ = run("route", &["-n", "delete", "-host", "198.51.100.77"], None);
-    let _ = run("pfctl", &["-a", PF_ANCHOR, "-F", "rules"], None);
-    if !before.pf {
-        let _ = run("pfctl", &["-d"], None);
+    for half in ["::/1", "8000::/1"] {
+        let args = ["-n", "delete", "-inet6", half, "::1", "-reject"];
+        let _ = run("route", &args, None);
     }
     let _ = run(
         "scutil",

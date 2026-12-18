@@ -7,12 +7,11 @@
 //! It implements [`WorkerFactory`], so it runs in-process in tests and behind the private worker
 //! channel in production (`fortino-sslvpn-worker`).
 
-pub mod device;
 mod session;
 pub mod transport;
 mod tunnel;
 #[cfg(target_os = "macos")]
-pub mod utun;
+pub use fortino_platform::utun;
 pub mod worker_main;
 
 use std::net::SocketAddr;
@@ -23,7 +22,7 @@ use fortino_core::worker::{WorkerConfig, WorkerFactory, WorkerHandle};
 use fortino_proto_sslvpn::identity::ClientIdentity;
 use tokio::sync::mpsc;
 
-pub use device::{DeviceFactory, LinkParams};
+pub use fortino_platform::device::{self, DeviceFactory, LinkParams};
 pub use transport::Trust;
 
 /// Why an attempt ended. Messages are sanitized and never carry secrets.

@@ -136,8 +136,8 @@ struct MenuView: View {
                 NSApp.activate(ignoringOtherApps: true)
             }
             if model.profiles.isEmpty {
-                // First run: importing is the usual way in for someone coming from FortiClient.
-                MenuRow(title: "Import from FortiClient…") {
+                // First run: importing is the usual way in for someone coming from another client.
+                MenuRow(title: "Import Profiles…") {
                     closePanel()
                     openWindow(id: "import")
                     NSApp.activate(ignoringOtherApps: true)

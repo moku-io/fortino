@@ -50,6 +50,8 @@ pub struct WorkerConfig {
     /// Debug only: per-profile SYSINFO overrides the EMS agent injects into its register and
     /// keepalive reports. Empty in normal use; see `fortino_ems::debug_override`.
     pub debug_ems_sysinfo: std::collections::BTreeMap<String, String>,
+    /// WireGuard settings; `None` for a FortiGate SSL VPN.
+    pub wireguard: Option<fortino_config::WireGuardSpec>,
 }
 
 /// Worker progress stages.
@@ -361,6 +363,8 @@ impl FakeRun {
         let pw = self.ask(ChallengeKind::Password, "Password").await?;
         self.step().await?;
         let ok = match &s.password {
+            // The fake peer takes any WireGuard key.
+            _ if cfg.wireguard.is_some() => !pw.is_empty(),
             Some(p) => pw.expose() == p,
             None => !pw.is_empty(),
         };
@@ -368,7 +372,7 @@ impl FakeRun {
         if !ok {
             return Err(fail(ErrorCode::AuthDenied, "credentials rejected"));
         }
-        if let Some(expected) = &s.otp {
+        if let Some(expected) = s.otp.as_ref().filter(|_| cfg.wireguard.is_none()) {
             let push = s.push_approval_ms;
             let otp = self
                 .ask_with(ChallengeKind::Otp, "Token code", push.is_some())
@@ -441,6 +445,7 @@ mod tests {
             ems: None,
             fct_uid: None,
             debug_ems_sysinfo: Default::default(),
+            wireguard: None,
         }
     }
 

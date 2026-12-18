@@ -8,11 +8,13 @@ B="${1:?binary dir}"
 W="$(mktemp -d /tmp/fortino-e2e.XXXX)"
 fail=0
 check() { if eval "$2"; then echo "PASS  $1"; else echo "FAIL  $1"; fail=1; fi; }
+# Reject routes for the two halves of IPv6.
+ipv6_block() { netstat -rn -f inet6 | grep -cE "^(::|8000::)/1 +::1 +[A-Za-z]*R"; }
 snapshot() {
     { netstat -rn -f inet | awk 'NR>4 && $3 !~ /[WL]/ && $2 !~ /^link#/ {print $1,$2,$3,$4}' | sort
       echo 'list State:/Network/Service/.*/DNS' | scutil
       pfctl -s info 2>/dev/null | awk '/^Status:/ {print $1, $2}'
-      pfctl -a com.apple/250.Fortino -s rules 2>/dev/null; } > "$1"
+      echo "ipv6_block=$(ipv6_block)"; } > "$1"
 }
 
 [[ "$(id -u)" == 0 ]] || { echo "needs root"; exit 2; }
@@ -53,7 +55,7 @@ check "new utun interface ($IF) with 10.212.134.200" 'ifconfig "$IF" 2>/dev/null
 check "split route 10.99/16 via the tunnel" 'route -n get 10.99.1.1 | grep -q "interface: $IF"'
 check "other traffic stays on en0" 'route -n get 1.1.1.1 | grep -q "interface: en0"'
 check "split DNS for intra.example" 'scutil --dns | grep -A3 "intra.example" | grep -q 10.0.0.54'
-check "IPv6 block loaded" 'pfctl -a com.apple/250.Fortino -s rules 2>/dev/null | grep -q "block drop quick inet6"'
+check "IPv6 block loaded" '[[ "$(ipv6_block)" == 2 ]]'
 check "ping through the tunnel" 'ping -c 2 -t 5 10.99.0.1 >/dev/null'
 
 "$W/fortino" disconnect
@@ -72,7 +74,7 @@ IF=$(comm -13 <(echo "$UTUNS_BEFORE") <(ifconfig -l | tr ' ' '\n' | grep '^utun'
 check "local DNS: split route 10.99/16 still via the tunnel ($IF)" 'route -n get 10.99.1.1 | grep -q "interface: $IF"'
 check "local DNS: no resolver for intra.example" '! scutil --dns | grep -q "intra.example"'
 check "local DNS: no Fortino resolver keys" '! echo "list State:/Network/Service/.*/DNS" | scutil | grep -qi fortino'
-check "local DNS: IPv6 block still loaded" 'pfctl -a com.apple/250.Fortino -s rules 2>/dev/null | grep -q "block drop quick inet6"'
+check "local DNS: IPv6 block still loaded" '[[ "$(ipv6_block)" == 2 ]]'
 check "local DNS: ping through the tunnel" 'ping -c 2 -t 5 10.99.0.1 >/dev/null'
 "$W/fortino" disconnect
 sleep 1

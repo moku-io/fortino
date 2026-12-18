@@ -324,6 +324,19 @@ impl ProfileStore {
 /// replacement that moves the profile elsewhere turns it off (the client then removes the
 /// password).
 fn keep_local_settings(existing: &ProfileSpec, spec: &mut ProfileSpec) {
+    if existing.wireguard.is_some() || spec.wireguard.is_some() {
+        // A WireGuard file describes the whole connection, and nothing carries over between
+        // VPN types. Only the user's own DNS choice and description stay.
+        if existing.wireguard.is_some() && spec.wireguard.is_some() {
+            if spec.dns_mode == crate::DnsMode::default() {
+                spec.dns_mode = existing.dns_mode;
+            }
+            if spec.description.is_none() {
+                spec.description = existing.description.clone();
+            }
+        }
+        return;
+    }
     let defaults = ProfileSpec::new(String::new(), spec.endpoint.host.clone());
     let (old, new) = (&existing.endpoint, &mut spec.endpoint);
     let same_gateway = old.host == new.host && old.port == new.port;

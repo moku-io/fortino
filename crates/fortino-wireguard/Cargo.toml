@@ -1,0 +1,26 @@
+[package]
+name = "fortino-wireguard"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "Native WireGuard worker: handshake, UDP carrier and tun device"
+
+[dependencies]
+fortino-config.workspace = true
+fortino-core.workspace = true
+fortino-platform.workspace = true
+fortino-secret.workspace = true
+boringtun.workspace = true
+rand.workspace = true
+tokio = { workspace = true, features = ["net", "time", "sync", "rt", "macros"] }
+tracing.workspace = true
+
+[dev-dependencies]
+base64.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true

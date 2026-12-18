@@ -837,3 +837,74 @@ fn status_watch_follows_a_restarted_service() {
     assert_ne!(first, second);
     drop(d2);
 }
+
+/// A WireGuard configuration becomes a profile, and its private key goes to the user's secret
+/// store: never to the service, the output or an export. Connecting then needs no prompt.
+#[test]
+fn wireguard_import_connects_with_the_saved_key() {
+    // Synthetic keys: 32 bytes of 7, 9 and 3 in base64.
+    const PRIVATE: &str = "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=";
+    const PEER: &str = "CQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQk=";
+    const PSK: &str = "AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM=";
+    let d = daemon();
+    let conf = |allowed: &str| {
+        format!(
+            "[Interface]\nPrivateKey = {PRIVATE}\nAddress = 10.8.0.2/24\n[Peer]\n\
+             PublicKey = {PEER}\nPresharedKey = {PSK}\nEndpoint = wg.example.org:51820\n\
+             AllowedIPs = {allowed}\n"
+        )
+    };
+    d.write("office.conf", &conf("10.8.0.0/24"));
+    let dry = d.run("--json profile import office.conf --dry-run");
+    assert_eq!(
+        json(&dry)["result"]["entries"][0]["spec"]["name"],
+        "office",
+        "{dry:?}"
+    );
+    let o = d.run("profile import office.conf");
+    assert_eq!(code(&o), 0, "{o:?}");
+    let show = d.run("--json profile show office");
+    let spec = &json(&show)["result"]["spec"];
+    assert_eq!(spec["wireguard"]["allowedIps"][0], "10.8.0.0/24");
+    assert_eq!(spec["savePassword"], true);
+
+    let c = d.run("--json connect office");
+    assert_eq!(code(&c), 0, "{c:?}");
+    assert_eq!(json(&c)["status"]["state"], "connected");
+    assert_eq!(code(&d.run("disconnect")), 0);
+
+    // Moving the peer keeps the key; its routing and keys only change through the file.
+    assert_eq!(
+        code(&d.run("profile edit office --host wg2.example.org")),
+        0
+    );
+    let st = json(&d.run("--json password status office"));
+    assert_eq!(st["result"]["otherGateway"], false);
+    assert_eq!(code(&d.run("profile edit office --full-ipv4")), 2);
+    // A wrong key is refused before it replaces the saved one.
+    d.write("wrong", &format!("{PEER}\n"));
+    assert_eq!(
+        code(&d.sh("\"$FORTINO_CLI\" password save office --stdin < wrong")),
+        2
+    );
+
+    d.write("office.conf", &conf("0.0.0.0/0"));
+    assert_eq!(code(&d.run("profile import office.conf")), 3);
+    let o2 = d.run("profile import office.conf --replace office");
+    assert_eq!(code(&o2), 0, "{o2:?}");
+    let details = d.run("profile show office");
+    assert!(stdout(&details).contains("full IPv4"), "{details:?}");
+
+    // FortiClient can't take it: skipped with a note, refused when named.
+    let all = d.run("profile export");
+    assert!(!stdout(&all).contains("wg.example.org"));
+    assert_eq!(code(&d.run("profile export office")), 2);
+
+    for out in [&dry, &o, &show, &c, &o2, &details, &all] {
+        let text = format!("{out:?}");
+        assert!(!text.contains(PRIVATE) && !text.contains(PSK));
+    }
+    assert_eq!(code(&d.run("profile remove office")), 0);
+    let creds = std::fs::read_to_string(d.dir.path().join("creds.json")).unwrap();
+    assert!(!creds.contains(PRIVATE));
+}

@@ -2,6 +2,11 @@
 
 What changed in each release of Fortino. Each section is also the release's notes on GitHub and in the app's update window.
 
+## Unreleased
+
+- **WireGuard (experimental).** Import a WireGuard (`wg-quick`) configuration from **File → Import Profiles…** or with `fortino profile import office.conf`, and connect as with any profile. The private key is saved in your login keychain and never stored by the VPN service. One peer per profile and IPv4 only; scripts in the file are never run. DNS servers are used for the domains the file names; without any, this Mac's DNS keeps answering. A tunnel for all traffic also blocks IPv6; one for some networks leaves it alone.
+- **The IPv6 block no longer depends on the macOS firewall.** Connecting failed with "pf's main ruleset doesn't evaluate Apple's anchors" when other software, such as FortiClient's ZTNA agent, had replaced the firewall rules. Fortino now rejects IPv6 with routes instead. IPv6 on your local network keeps working while connected.
+
 ## 0.8.7
 
 - **EMS troubleshooting.** At the debug log level, each EMS request shows the address and hardware address actually reported, and the address that reached the EMS; the EMS's registration status is shown in full.

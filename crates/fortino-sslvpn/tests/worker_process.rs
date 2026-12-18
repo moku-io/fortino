@@ -30,7 +30,14 @@ struct H {
     net: Arc<Mutex<FakeState>>,
 }
 
+/// A daemon and the mock gateway, with the profile connected.
 async fn harness(pin_ok: bool) -> H {
+    let (h, spec) = idle_harness(pin_ok).await;
+    h.connect(spec);
+    h
+}
+
+async fn idle_harness(pin_ok: bool) -> (H, ProfileSpec) {
     let sc = Scenario {
         users: vec![User {
             username: "alice".into(),
@@ -74,27 +81,34 @@ async fn harness(pin_ok: bool) -> H {
     spec.endpoint.port = mock.addr.port();
     spec.trust_id = "lab".into();
     spec.username_hint = Some("alice".into());
-    let p = session.with_store(|s| s.create(PEER.uid, spec)).unwrap();
-    session
-        .connect(
-            PEER,
-            ConnectParams {
-                profile_id: p.id,
-                revision: p.revision,
-                request_key: "k".into(),
-                username: None,
-            },
-        )
-        .unwrap();
-    H {
+    let h = H {
         _dir: dir,
         _mock: mock,
         session,
         net,
-    }
+    };
+    (h, spec)
 }
 
 impl H {
+    fn connect(&self, spec: ProfileSpec) {
+        let p = self
+            .session
+            .with_store(|s| s.create(PEER.uid, spec))
+            .unwrap();
+        self.session
+            .connect(
+                PEER,
+                ConnectParams {
+                    profile_id: p.id,
+                    revision: p.revision,
+                    request_key: "k".into(),
+                    username: None,
+                },
+            )
+            .unwrap();
+    }
+
     async fn wait(&self, mut pred: impl FnMut(&Status) -> bool) -> Status {
         tokio::time::timeout(Duration::from_secs(20), async {
             loop {
@@ -154,4 +168,55 @@ async fn wrong_pin_is_a_trust_failure_before_any_prompt() {
         s.last_result.and_then(|r| r.code),
         Some(ErrorCode::TrustFailure)
     );
+}
+
+/// A WireGuard profile runs in the same worker process. Its trust ID names no file, which would
+/// fail an SSL VPN attempt: WireGuard has no certificate. As above, the daemon refusing the
+/// loopback peer proves that the handshake completed and `Up` was sent.
+#[tokio::test]
+async fn worker_process_completes_a_wireguard_handshake() {
+    use boringtun::noise::{Tunn, TunnResult};
+    use boringtun::x25519::{PublicKey, StaticSecret};
+    use fortino_config::wireguard::{WgSecrets, parse_conf};
+    use fortino_secret::Secret;
+
+    // Synthetic keys: 32 bytes of 7 (this device) and 9 (the peer).
+    let key = "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=";
+    let device = WgSecrets::parse(&Secret::new(key)).unwrap().public_key();
+    let peer_secret = StaticSecret::from([9u8; 32]);
+    let peer_public =
+        fortino_config::wireguard::WgPublicKey(PublicKey::from(&peer_secret).to_bytes());
+    let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let port = udp.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let mut t = Tunn::new(peer_secret, PublicKey::from(device.0), None, None, 1, None);
+        let (mut buf, mut out) = ([0; 2048], [0; 2048]);
+        loop {
+            let (n, from) = udp.recv_from(&mut buf).await.unwrap();
+            if let TunnResult::WriteToNetwork(p) =
+                t.decapsulate(Some(from.ip()), &buf[..n], &mut out)
+            {
+                udp.send_to(p, from).await.unwrap();
+            }
+        }
+    });
+
+    let conf = format!(
+        "[Interface]\nPrivateKey = {key}\nAddress = 10.8.0.2/24\n[Peer]\nPublicKey = {peer_public}\n\
+         Endpoint = 127.0.0.1:{port}\nAllowedIPs = 10.8.0.0/24\n"
+    );
+    let mut spec = parse_conf(conf.as_bytes(), "wg")
+        .unwrap()
+        .preview
+        .entries
+        .remove(0)
+        .spec;
+    spec.trust_id = "absent".into();
+    let (h, _) = idle_harness(true).await;
+    h.connect(spec);
+    h.answer(ChallengeKind::Password, key).await;
+    let s = h.wait(|s| s.state == State::Idle).await;
+    let r = s.last_result.unwrap();
+    assert_eq!(r.code, Some(ErrorCode::NetworkConfigFailure), "{r:?}");
+    assert!(r.message.contains("gateway address"), "{r:?}");
 }

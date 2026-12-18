@@ -12,7 +12,9 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand};
-use fortino_config::{DnsMode, EmsServer, Host, IpPolicy, Profile, ProfileSpec};
+use fortino_config::import::ImportError;
+use fortino_config::wireguard::{self, WgSecrets};
+use fortino_config::{DnsMode, EmsServer, Host, IpPolicy, Profile, ProfileSpec, WireGuardSpec};
 use fortino_core::client::{Client, DEFAULT_SOCKET};
 use fortino_core::proto::{
     ChallengeKind, ConnectParams, Empty, Event, ProfileImportParams, State, Status,
@@ -124,9 +126,9 @@ enum ProfileCmd {
         /// Profile name or ID.
         name: String,
     },
-    /// Import profiles from a FortiClient XML export.
+    /// Import profiles from a FortiClient XML export, or one from a WireGuard configuration.
     Import(ImportArgs),
-    /// Export profiles as a FortiClient XML configuration (no usernames or passwords).
+    /// Export SSL VPN profiles as a FortiClient XML configuration (no usernames or passwords).
     Export(ExportArgs),
 }
 
@@ -274,8 +276,12 @@ struct EditArgs {
 
 #[derive(Debug, Args)]
 struct ImportArgs {
-    /// FortiClient XML export.
+    /// FortiClient XML export, or a WireGuard (wg-quick) configuration. A WireGuard private key
+    /// is saved in your login keychain.
     file: PathBuf,
+    /// Name for the profile made from a WireGuard configuration (default: the file's name).
+    #[arg(long)]
+    name: Option<String>,
     /// Only show what would be imported.
     #[arg(long)]
     dry_run: bool,
@@ -381,7 +387,7 @@ async fn run(cli: Cli) -> CmdResult {
     if let Cmd::Profile(ProfileCmd::Import(a)) = &cli.cmd
         && a.dry_run
     {
-        let preview = read_import_preview(&a.file)?;
+        let preview = read_import_file(&a.file, a.name.as_deref())?.preview;
         if json {
             print_json(&preview);
         } else {
@@ -724,6 +730,11 @@ async fn profile(c: &Client, cmd: ProfileCmd, json: bool) -> CmdResult {
 
 fn apply_edit(p: &Profile, e: EditArgs) -> Result<ProfileSpec, Failure> {
     let mut s = p.spec.clone();
+    if s.wireguard.is_some() && (e.full_ipv4 || e.split_ipv4 || e.username.is_some()) {
+        return Err(invalid(
+            "a WireGuard profile's routing and keys come from its configuration: change the file and import it again with --replace",
+        ));
+    }
     if let Some(n) = e.rename {
         s.name = n;
     }
@@ -808,17 +819,40 @@ fn forget_saved(profile_id: &str) -> bool {
     }
 }
 
-fn read_import_preview(file: &std::path::Path) -> Result<fortino_config::import::Preview, Failure> {
+/// What an import file holds.
+struct ImportFile {
+    preview: fortino_config::import::Preview,
+    /// The keys of a WireGuard configuration, for the one profile in it.
+    keys: Option<WgSecrets>,
+}
+
+fn read_import_file(file: &std::path::Path, name: Option<&str>) -> Result<ImportFile, Failure> {
     use std::io::Read;
     // One byte over the importer's limit is enough for it to refuse the file; a huge file or a
     // pipe is never read whole.
     let limit = u64::try_from(fortino_config::import::MAX_INPUT).unwrap_or(u64::MAX);
-    let mut bytes = Vec::new();
+    let mut bytes = zeroize::Zeroizing::new(Vec::new());
     std::fs::File::open(file)
         .and_then(|f| f.take(limit.saturating_add(1)).read_to_end(&mut bytes))
         .map_err(|e| invalid(format!("cannot read {}: {e}", file.display())))?;
-    fortino_config::import::parse(&bytes)
-        .map_err(|e| Failure(ProtoError::new(ErrorCode::InvalidProfile, e.to_string())))
+    let refused =
+        |e: ImportError| Failure(ProtoError::new(ErrorCode::InvalidProfile, e.to_string()));
+    if wireguard::looks_like_conf(&bytes) {
+        let stem = file.file_stem().map(|s| s.to_string_lossy());
+        let name = name.or(stem.as_deref()).unwrap_or_default();
+        let w = wireguard::parse_conf(&bytes, name).map_err(refused)?;
+        return Ok(ImportFile {
+            preview: w.preview,
+            keys: Some(w.secrets),
+        });
+    }
+    if name.is_some() {
+        return Err(invalid("--name is for WireGuard configurations only"));
+    }
+    Ok(ImportFile {
+        preview: fortino_config::import::parse(&bytes).map_err(refused)?,
+        keys: None,
+    })
 }
 
 async fn export(c: &Client, a: ExportArgs, json: bool) -> CmdResult {
@@ -836,6 +870,18 @@ async fn export(c: &Client, a: ExportArgs, json: bool) -> CmdResult {
         }
         v
     };
+    let (specs, wireguard): (Vec<_>, Vec<_>) =
+        specs.into_iter().partition(|s| s.wireguard.is_none());
+    if !wireguard.is_empty() {
+        let names: Vec<&str> = wireguard.iter().map(|s| s.name.as_str()).collect();
+        let names = names.join(", ");
+        if !a.names.is_empty() {
+            return Err(invalid(format!(
+                "FortiClient has no WireGuard connections; leave out {names}"
+            )));
+        }
+        eprintln!("fortino: note: not exported, because FortiClient has no WireGuard: {names}");
+    }
     let xml = fortino_config::export::to_forticlient_xml(&specs);
     match &a.output {
         Some(path) => {
@@ -853,7 +899,7 @@ async fn export(c: &Client, a: ExportArgs, json: bool) -> CmdResult {
 }
 
 async fn import(c: &Client, a: ImportArgs, json: bool) -> CmdResult {
-    let preview = read_import_preview(&a.file)?;
+    let ImportFile { preview, keys } = read_import_file(&a.file, a.name.as_deref())?;
     let mut entries: Vec<_> = preview.eligible().cloned().collect();
     if !a.select.is_empty() {
         let keys: Vec<String> = a
@@ -900,6 +946,31 @@ async fn import(c: &Client, a: ImportArgs, json: bool) -> CmdResult {
         if was_saving && !c.profile_get(&x.id.0).await?.spec.save_password && forget_saved(&x.id.0)
         {
             forgotten.push(x.name.clone());
+        }
+    }
+    // Also for an unchanged profile: its preshared key may be new, or the item may be gone.
+    if let (Some(keys), Some(x)) = (&keys, r.results.first()) {
+        let p = c.profile_get(&x.id.0).await?;
+        let store = credstore::open();
+        store
+            .save(
+                &p.id.0,
+                &p.spec.name,
+                p.spec.username_hint.as_deref().unwrap_or_default(),
+                &saved::gateway(&p.spec),
+                &keys.to_secret(),
+            )
+            .map_err(|e| {
+                Failure(ProtoError::new(
+                    ErrorCode::Internal,
+                    format!(
+                        "{} was imported, but its private key could not be saved ({e}); import the file again",
+                        p.spec.name
+                    ),
+                ))
+            })?;
+        if !json {
+            println!("Saved the private key in {}.", store.location());
         }
     }
     if json {
@@ -1356,6 +1427,21 @@ fn read_stdin_line() -> Result<zeroize::Zeroizing<String>, Failure> {
     Ok(v)
 }
 
+/// Refuses to save a key that this WireGuard profile couldn't connect with.
+fn check_wireguard_key(key: &str, own: &str, wg: &WireGuardSpec) -> Result<(), Failure> {
+    let keys = WgSecrets::parse(&fortino_secret::Secret::new(key))
+        .map_err(|_| invalid("that is not a WireGuard private key"))?;
+    if keys.public_key().to_string() != own {
+        return Err(invalid("the private key is not the one this profile uses"));
+    }
+    if wg.preshared_key && keys.preshared_key.is_none() {
+        return Err(invalid(
+            "this peer also needs its preshared key: give both, separated by a space",
+        ));
+    }
+    Ok(())
+}
+
 fn store_failure(e: &fortino_secret::StoreError) -> Failure {
     Failure(ProtoError::new(ErrorCode::Internal, e.to_string()))
 }
@@ -1436,6 +1522,9 @@ async fn password(c: &mut Client, cmd: PasswordCmd, json: bool) -> CmdResult {
                         })?,
                 )
             };
+            if let Some(wg) = &p.spec.wireguard {
+                check_wireguard_key(&pw, &username, wg)?;
+            }
             store
                 .save(
                     &p.id.0,

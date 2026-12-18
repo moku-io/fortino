@@ -1,4 +1,5 @@
-// Import window: preview a FortiClient XML export (parsed by fortino in this user's process),
+// Import window: preview a FortiClient XML export or a WireGuard configuration (parsed by fortino
+// in this user's process),
 // choose entries and replacements, optionally set EMS servers, then commit in one transaction.
 
 import AppKit
@@ -86,6 +87,8 @@ struct ImportWindow: View {
     @State private var busy = false
     @State private var imported: ImportOutcome?
     @State private var dropTargeted = false
+    /// The file being imported is a WireGuard configuration.
+    @State private var wireGuard = false
 
     static let fileTypes = [UTType.xml] + [UTType(filenameExtension: "conf")].compactMap { $0 }
 
@@ -115,8 +118,8 @@ struct ImportWindow: View {
             Image(systemName: "square.and.arrow.down.on.square")
                 .font(.system(size: 44, weight: .light))
                 .foregroundStyle(dropTargeted ? Color.accentColor : .secondary)
-            Text("Import from FortiClient").font(.title2.weight(.semibold))
-            Text("Drop a FortiClient backup (.conf) or XML export here, or choose the file. Backups saved with a password can't be read.")
+            Text("Import Profiles").font(.title2.weight(.semibold))
+            Text("Drop a FortiClient backup (.conf), an XML export or a WireGuard configuration (.conf) here, or choose the file. FortiClient backups saved with a password can't be read.")
                 .multilineTextAlignment(.center)
                 .foregroundStyle(.secondary)
                 .frame(maxWidth: 400)
@@ -133,7 +136,7 @@ struct ImportWindow: View {
                     .frame(maxWidth: 420)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            Text("Profiles are checked before anything is saved. Passwords and scripts in the file are never imported.")
+            Text("Profiles are checked before anything is saved. FortiClient passwords and scripts are never imported; a WireGuard private key goes to your login keychain.")
                 .font(.footnote)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
@@ -200,7 +203,7 @@ struct ImportWindow: View {
                         }
                         if p.excluded_ipsec > 0 {
                             notImportedRow(plural(p.excluded_ipsec, "IPsec connection", "IPsec connections"),
-                                           "Fortino supports SSL VPN only.",
+                                           "Fortino doesn't support IPsec.",
                                            symbol: "minus.circle", tint: .secondary)
                         }
                         ForEach(p.notes, id: \.self) { n in
@@ -249,7 +252,9 @@ struct ImportWindow: View {
             .multilineTextAlignment(.center)
             .frame(maxWidth: 460)
             if r.changed > 0 {
-                Text("Connect from the menu bar. Fortino asks for your password when you connect.")
+                Text(wireGuard
+                     ? "Connect from the menu bar. The private key is in your login keychain."
+                     : "Connect from the menu bar. Fortino asks for your password when you connect.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
             }
@@ -283,6 +288,7 @@ struct ImportWindow: View {
 
     private func endpoint(_ e: PreviewEntry) -> String {
         let ep = e.spec.endpoint
+        if e.spec.wireguard != nil { return "WireGuard · \(ep.host):\(ep.port)" }
         let port = ep.port == 443 ? "" : ":\(ep.port)"
         return ep.host + port + (ep.realm.map { " · realm \($0)" } ?? "")
     }
@@ -310,7 +316,9 @@ struct ImportWindow: View {
                         set: { if $0 { replace.insert(e.ordinal) } else { replace.remove(e.ordinal) } }))
                         .controlSize(.small)
                         .disabled(!on)
-                        .help("Replace the existing profile with this one. Its username, routing and DNS choices stay; a saved password is removed if the gateway changes.")
+                        .help(e.spec.wireguard != nil
+                              ? "Replace the existing profile, including its keys, with this one."
+                              : "Replace the existing profile with this one. Its username, routing and DNS choices stay; a saved password is removed if the gateway changes.")
                 }
             }
             VStack(alignment: .leading, spacing: 4) {
@@ -327,7 +335,7 @@ struct ImportWindow: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
-                if on {
+                if on && e.spec.wireguard == nil {
                     HStack {
                         Text("EMS server").font(.callout).foregroundStyle(.secondary)
                         TextField("Optional, e.g. ems.example.com", text: Binding(
@@ -364,7 +372,9 @@ struct ImportWindow: View {
     private func summary(_ p: ImportPreview) -> String {
         let total = p.entries.count + p.rejected.count
         let eligible = p.entries.filter(\.eligible).count
-        var parts = [plural(total, "SSL VPN connection", "SSL VPN connections")]
+        var parts = [p.entries.contains { $0.spec.wireguard != nil }
+            ? "WireGuard configuration"
+            : plural(total, "SSL VPN connection", "SSL VPN connections")]
         if eligible < total { parts.append("\(eligible) can be imported") }
         parts.append("\(selected.count) selected")
         return parts.joined(separator: " · ")
@@ -380,7 +390,7 @@ struct ImportWindow: View {
         let panel = NSOpenPanel()
         panel.allowedContentTypes = Self.fileTypes
         panel.allowsMultipleSelection = false
-        panel.message = "Choose a FortiClient backup (.conf) or XML export."
+        panel.message = "Choose a FortiClient backup (.conf), an XML export or a WireGuard configuration (.conf)."
         guard panel.runModal() == .OK, let url = panel.url else { return }
         load(url)
     }
@@ -415,6 +425,7 @@ struct ImportWindow: View {
     private func commit() {
         guard let url = file, let p = preview else { return }
         let chosen = p.entries.filter { selected.contains($0.ordinal) }
+        wireGuard = p.entries.contains { $0.spec.wireguard != nil }
         for e in chosen {
             if case .failure = parseEms(ems[e.ordinal] ?? "") {
                 message = "Fix the EMS server for \(e.spec.name)."

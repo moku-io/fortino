@@ -45,6 +45,9 @@ pub enum ImportError {
     /// Malformed XML.
     #[error("malformed XML near byte {0}")]
     Malformed(u64),
+    /// A WireGuard configuration this client can't use (see [`crate::wireguard`]).
+    #[error("WireGuard configuration: {0}")]
+    WireGuard(String),
 }
 
 /// An entry that could not be parsed at all.

@@ -23,6 +23,7 @@ Connects to your company's FortiGate. Then gets out of your way.
 ## Features
 
 - **FortiClient EMS registration, one per profile.** Each VPN profile has its own EMS. Switching organizations takes one click, with no unregister and re-register ritual.
+- **WireGuard too** (experimental). Import a `wg-quick` configuration and connect from the same menu; the private key stays in your Keychain.
 - **Password + OTP**, strict TLS, and an in-app review for pinning a gateway certificate.
 - **Split routes and per-domain split DNS**, a DNS choice for each profile, and an IPv6 leak block.
 - **Crash-safe networking.** Every route and DNS change goes into a journal first, so it gets rolled back even after a crash.

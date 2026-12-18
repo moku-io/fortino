@@ -1,10 +1,10 @@
-//! The tun device the worker creates once PPP is up, and an in-memory one for tests.
+//! The tun device the worker creates once the tunnel is negotiated, and an in-memory one for tests.
 
 use std::io;
 use std::net::Ipv4Addr;
 use std::sync::{Arc, Mutex};
 
-use fortino_platform::{BoxFut, PacketIo, TunDevice};
+use crate::{BoxFut, PacketIo, TunDevice};
 use tokio::sync::mpsc;
 
 /// Addresses and MTU for the tunnel interface.

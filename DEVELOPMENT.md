@@ -10,7 +10,8 @@ How to run the daemon, CLI and desktop app on one Mac without root and without c
 | `crates/fortino-proto-ems` | Sans-IO FortiClient EMS codecs: requests, replies, `SYSINFO`, host-verification rules, tags. |
 | `crates/fortino-sslvpn` | The native tunnel worker and `fortino-sslvpn-probe`. |
 | `crates/fortino-ems` | The EMS agent, its per-server registration store and `fortino-ems-probe`. |
-| `crates/fortino-config` | Profile model and validation, the SQLite profile store and the FortiClient XML importer and exporter. |
+| `crates/fortino-config` | Profile model and validation, the SQLite profile store, the FortiClient XML importer and exporter and the WireGuard importer. |
+| `crates/fortino-wireguard` | Native WireGuard worker: handshake, UDP carrier and tun device. Runs in the same worker process as the SSL VPN one. |
 | `crates/fortino-core` | Control protocol types, framing, error and exit codes, the worker interface and the fake worker. |
 | `crates/fortino-platform` | Network changes behind `NetPlatform`, with a write-ahead journal; the macOS controller. |
 | `crates/fortinod` | Daemon: socket server, peer authorization, session state machine, network controller. |
@@ -59,6 +60,7 @@ fortino password forget demo-vpn                          # remove it; --no-save
 fortino status --watch --json
 fortino disconnect
 fortino profile import export.xml --dry-run
+fortino profile import office.conf --name office         # a WireGuard (wg-quick) file; --replace office updates it
 fortino profile export -o profiles.xml                    # FortiClient XML; all profiles, or name some
 fortino log-level debug                               # or error, warn, info, trace; no argument shows it
 fortino ems-status ems.example.org:8013                  # registration state and the next step
@@ -72,6 +74,8 @@ fortino ems-deregister ems.example.org:8013              # remove this Mac's reg
 `fortinod` starts at `RUST_LOG` (default `info`); `fortino log-level` and the app's **Log level** setting change it at runtime and save it in the state directory (`log-level`), so it is restored when the daemon starts; `RUST_LOG`, when set, takes precedence. Choosing `info` removes the saved level. At every level, logs go through a redacting writer and never carry passwords, codes or cookie values. The installed service logs to `/var/log/fortinod.log`.
 
 Saved passwords live in the user's login Keychain, written and read only by `fortino` (the app runs its bundled copy), never by the daemon: one item per profile, service `org.fortino.vpn.<profile ID>`, account the username, kind (description) naming the gateway it was saved for (`host:port`, and `/realm`). A password saved for another gateway or username is never sent: a profile moved elsewhere asks again, and the typed password replaces the item once connected. A password typed during a connection is saved once the tunnel is up; a saved password the gateway rejects is marked in the item's comment and not sent again until a new one is saved. Save password needs the profile's username (the service refuses the profile otherwise); `fortino password save` on a profile without one sets it from `--username` or a prompt, and only while disconnected. `--password-fd` bypasses the store. `FORTINO_CREDENTIAL_STORE=none` turns saved passwords off for one run.
+
+A WireGuard profile is a profile with a `wireguard` section (`crates/fortino-config/src/wireguard.rs`): the peer's key, the tunnel address, the allowed IPs and the DNS settings, nothing secret. Its saved password is the private key in base64, followed by a space and the preshared key if there is one; its username is this device's public key, and the item names the peer's key instead of a gateway address, so the peer can move without losing the key. The worker asks for the key with an ordinary password prompt, checks that it belongs to the profile, and reports `Up` only after a completed handshake. A peer stays silent to a key it doesn't know, so that is a transport failure, not a rejected password. The allowed IPs decide the routes and which packets are accepted; `0.0.0.0/0` is a full tunnel. The protocol engine is `boringtun`, without its device and socket code. Not supported: several peers, IPv6, DNS servers for every name, and changing network settings while connected.
 
 Some EMS servers accept a registration only with a connection key from the administrator. When an EMS refuses one, `ems.status` reports why (`refusal`, with `key: true` when the key is missing or wrong) until a registration succeeds or the key changes, and EMS Setup offers **Enter Connection Key…**. `ems.setKey` saves the key for a server that is configured or approved on this Mac, in the daemon's registration store (`<state_dir>/ems/keys`, root-only, mode 0600). The daemon sends it in REGISTER and never returns or logs it; `ems.status` only says whether one is saved (`key`). A `key_file` in the daemon configuration takes precedence. A saved key lasts while a profile names its server: when a profile change leaves no profile (of any user) using it, the daemon removes it.
 
@@ -94,7 +98,7 @@ The app parses XML imports by running `fortino --json profile import … --dry-r
 
 ## Tests
 
-`cargo test --workspace` runs everything unprivileged: the daemon over its socket, a real worker process (`fortino-stub-worker`), the CLI against an in-process daemon, property tests for every protocol parser, and the native worker against the mock FortiGate and EMS with an in-memory tun device.
+`cargo test --workspace` runs everything unprivileged: the daemon over its socket, a real worker process (`fortino-stub-worker`), the CLI against an in-process daemon, property tests for every protocol parser, and the native workers against the mock FortiGate and EMS, or a WireGuard peer on loopback, with an in-memory tun device. WireGuard has not run on a real `utun` or against a real server yet.
 
 Tests never touch your keychain: the CLI tests set `FORTINO_CREDENTIAL_STORE=file:<path>`, a plain JSON store that only debug builds accept. The Keychain backend has one round-trip test that writes a throwaway item to your login keychain and removes it; run it on request with `cargo test -p fortino-secret --features platform-store -- --ignored keychain`.
 
@@ -102,9 +106,11 @@ Before sending a change: `cargo fmt --all`, `cargo clippy --workspace --all-targ
 
 ### Root tests in a disposable macOS VM
 
-The macOS network controller changes routes, resolvers and pf, so its live tests (`crates/fortino-platform/tests/macos_root.rs`) run only as root inside a VM with `FORTINO_VM_ROOT_TESTS=1`; anywhere else they do nothing. `scripts/macos-vm-test.sh` clones a [Tart](https://tart.run) VM (base `ghcr.io/cirruslabs/macos-sequoia-xcode:26.6`, override with `FORTINO_VM_BASE`; `TART_HOME` sets where VMs live), runs them as root and deletes the clone. Never run these tests, or anything else that changes network state as root, on your own Mac.
+The macOS network controller changes routes and resolvers, so its live tests (`crates/fortino-platform/tests/macos_root.rs`) run only as root inside a VM with `FORTINO_VM_ROOT_TESTS=1`; anywhere else they do nothing. `scripts/macos-vm-test.sh` clones a [Tart](https://tart.run) VM (base `ghcr.io/cirruslabs/macos-sequoia-xcode:26.6`, override with `FORTINO_VM_BASE`; `TART_HOME` sets where VMs live), runs them as root and deletes the clone. Never run these tests, or anything else that changes network state as root, on your own Mac.
 
 `scripts/macos-vm-e2e.sh` runs the whole stack in a fresh clone: the mock gateway on the VM's address, `fortinod` as root with the macOS controller, a real `utun`, and `fortino connect`. It checks split routes and DNS, the IPv6 block and a ping through the tunnel, disconnects, and compares routes, resolver keys and pf with the state before.
+
+The IPv6 block is a pair of reject routes (`::/1` and `8000::/1` to `::1`), not pf rules: FortiClient's ZTNA agent and other security software replace pf's main ruleset, and a block kept in an anchor then stops working without notice. The local network keeps IPv6, and the block is refused while another VPN routes those prefixes. Journals from versions that used pf are still undone.
 
 ### Against a real gateway
 

@@ -15,6 +15,7 @@ fortino-platform.workspace = true
 fortino-proto-sslvpn.workspace = true
 fortino-tls.workspace = true
 fortino-secret.workspace = true
+fortino-wireguard.workspace = true
 rustls.workspace = true
 tokio-rustls.workspace = true
 rustls-pki-types = { workspace = true, features = ["std"] }
@@ -28,6 +29,7 @@ sha2.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
+boringtun.workspace = true
 fortino-mock.workspace = true
 fortinod = { path = "../fortinod" }
 tempfile = "3"
@@ -35,7 +37,3 @@ tokio.workspace = true
 
 [lints]
 workspace = true
-
-[target.'cfg(target_os = "macos")'.dependencies]
-# Creates the utun interface. Route management is disabled: the daemon owns routes.
-tun-rs = { version = "2.8.18", features = ["async_tokio"] }

@@ -140,7 +140,7 @@ pub fn build_session(cfg: &DaemonConfig) -> Result<Arc<Session>, String> {
 fn real_network(
     journal: std::path::PathBuf,
 ) -> Result<Box<dyn crate::netctl::NetController>, String> {
-    tracing::info!("using the macOS network controller (route, scutil, pfctl)");
+    tracing::info!("using the macOS network controller (route, netstat, scutil)");
     let j = Journaled::open(fortino_platform::macos::MacNet::system(), journal)
         .map_err(|e| format!("network journal: {e}"))?;
     Ok(Box::new(JournaledController::new(j)))
