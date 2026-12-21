@@ -2,6 +2,10 @@
 
 What changed in each release of Fortino. Each section is also the release's notes on GitHub and in the app's update window.
 
+## 0.8.8
+
+- **Update checks.** Fortino checks for updates at launch as well as once a day, and shows the update window with the release notes when a new version is available. Settings → General turns automatic checks off.
+
 ## 0.8.7
 
 - **EMS troubleshooting.** At the debug log level, each EMS request shows the address and hardware address actually reported, and the address that reached the EMS; the EMS's registration status is shown in full.
