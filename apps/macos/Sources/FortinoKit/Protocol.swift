@@ -67,6 +67,30 @@ public struct WireGuardSpec: Codable, Equatable {
     public var presharedKey: Bool?
 }
 
+/// IPsec settings of a profile, from its imported FortiClient configuration. Nothing here is
+/// secret: the preshared key is in the login keychain. Algorithm names are kept as the service
+/// writes them.
+public struct IpsecSpec: Codable, Equatable {
+    public struct IkeProposal: Codable, Equatable {
+        public var cipher: String
+        public var prf: String
+    }
+    public struct EspProposal: Codable, Equatable {
+        public var cipher: String
+    }
+    public var ikeProposals: [IkeProposal]
+    public var dhGroups: [String]
+    public var espProposals: [EspProposal]
+    public var pfsGroups: [String]?
+    public var eap: Bool?
+    public var localId: String?
+    public var peerId: String?
+    public var remoteNetworks: [String]
+    public var dpdInterval: Int?
+    public var ikeLifetime: Int
+    public var childLifetime: Int
+}
+
 public struct ProfileSpec: Codable, Equatable {
     public var name: String
     public var description: String?
@@ -89,6 +113,8 @@ public struct ProfileSpec: Codable, Equatable {
     /// Set for a WireGuard profile; `usernameHint` is then this Mac's public key. Must survive
     /// an edit: without it the profile would become an SSL VPN one.
     public var wireguard: WireGuardSpec?
+    /// Set for an IPsec profile. Must survive an edit, like `wireguard`.
+    public var ipsec: IpsecSpec?
 
     public init(name: String, endpoint: Endpoint) {
         self.name = name
@@ -102,6 +128,7 @@ public struct ProfileSpec: Codable, Equatable {
         self.trustId = "system"
         self.debugEmsSysinfo = nil
         self.wireguard = nil
+        self.ipsec = nil
     }
 }
 
@@ -151,6 +178,7 @@ public enum ChallengeKind: String, Codable {
     case username
     case password
     case otp
+    case presharedKey = "preshared-key"
     public var isSecret: Bool { self != .username }
 }
 

@@ -29,7 +29,7 @@ struct ProfilesWindow: View {
                     }
                     .tag(p.id)
                     .contextMenu {
-                        if p.spec.wireguard == nil {
+                        if p.spec.wireguard == nil && p.spec.ipsec == nil {
                             Button("Set EMS Server…") { model.setEmsServer(for: p.id) }
                         }
                     }
@@ -76,7 +76,7 @@ struct ProfilesWindow: View {
                     Button("New Profile") { creating = true }
                     Button("Import Profiles…") { openWindow(id: "import") }
                     Button("Export to FortiClient…") { Task { await model.exportProfiles() } }
-                        .disabled(model.profiles.allSatisfy { $0.spec.wireguard != nil })
+                        .disabled(model.profiles.allSatisfy { $0.spec.wireguard != nil || $0.spec.ipsec != nil })
                 } label: {
                     Label("New Profile", systemImage: "plus")
                 } primaryAction: {
@@ -498,6 +498,8 @@ struct ProfileEditor: View {
     @State private var serverError: ProtoError?
     @State private var saving = false
     @State private var confirmDelete = false
+    /// What the keychain holds for an IPsec profile's preshared key (`fortino psk status`).
+    @State private var pskState: String?
     /// Fields the user has edited; a new profile shows a field's error only after that, or
     /// after Create, so an empty form doesn't open covered in red.
     @State private var touched: Set<String> = []
@@ -551,6 +553,8 @@ struct ProfileEditor: View {
             }
             if let wg = profile?.spec.wireguard {
                 wireGuardSections(wg)
+            } else if let x = profile?.spec.ipsec {
+                ipsecSections(x)
             } else {
                 sslVpnSections
             }
@@ -624,6 +628,87 @@ struct ProfileEditor: View {
             footnote(draft.policy == .fullIpv4
                      ? "All IPv4 traffic goes through the tunnel. IPv6 is blocked while connected."
                      : "Only the allowed IPs go through the tunnel. IPv6 traffic is never sent through it.")
+        }
+    }
+
+    /// An IPsec profile: the gateway's address, the name, the account and the DNS choice can
+    /// change here; algorithms and networks come from the FortiClient configuration.
+    @ViewBuilder private func ipsecSections(_ x: IpsecSpec) -> some View {
+        Section {
+            HStack(alignment: .firstTextBaseline) {
+                field("VPN gateway", text: $draft.host, key: "host", focus: .host, prompt: "vpn.example.org")
+                TextField("Port", text: $draft.port)
+                    .frame(width: 70)
+                    .focused($focus, equals: .port)
+                    .onChange(of: draft.port) { _ in touched.insert("port") }
+                    .accessibilityLabel("VPN gateway port")
+            }
+            if let e = fieldError("port") { errorText(e) }
+            value("Protocol", "IPsec (IKEv2)")
+            value("Encryption", ipsecAlgorithms(x))
+            value("Networks", x.remoteNetworks.joined(separator: ", "))
+            LabeledContent("Preshared key") {
+                Text(pskSummary).foregroundStyle(.secondary)
+            }
+            .task(id: profile?.revision) {
+                if let p = profile { pskState = await model.pskStatus(p.id) }
+            }
+        } header: {
+            Text("Gateway")
+        } footer: {
+            footnote("The preshared key is asked for when you first connect, then kept in your login keychain. To change the algorithms or networks, import the FortiClient configuration again and choose Replace.")
+        }
+        Section {
+            field("Name", text: $draft.name, key: "name", focus: .name, prompt: "Required")
+            if x.eap == true {
+                field("Username", text: $draft.username, key: "username", focus: .username,
+                      prompt: draft.savePassword ? "Required" : "Asked when connecting")
+            }
+            TextField("Description", text: $draft.description, prompt: Text("Optional"))
+            if x.eap == true {
+                Toggle("Save password in Keychain", isOn: $draft.savePassword)
+                    .disabled(!draft.hasUsername && !draft.savePassword)
+                    .help(draft.hasUsername || draft.savePassword
+                          ? "" : "Enter the username you sign in with first")
+                if let p = profile, p.spec.savePassword == true, draft.savePassword {
+                    SavedPasswordRow(model: model, profile: p)
+                }
+            }
+        } header: {
+            Text("Account")
+        } footer: {
+            if x.eap != true {
+                footnote("This connection signs in with the preshared key alone.")
+            }
+        }
+        Section {
+            Picker("DNS", selection: $draft.dns) {
+                ForEach(DnsMode.allCases) { Text($0.label).tag($0) }
+            }
+        } header: {
+            Text("Network")
+        } footer: {
+            footnote(draft.policy == .fullIpv4
+                     ? "All IPv4 traffic goes through the tunnel. IPv6 is blocked while connected."
+                     : "Only the networks above, and those the gateway adds, go through the tunnel. IPv6 traffic is never sent through it.")
+        }
+    }
+
+    private func ipsecAlgorithms(_ x: IpsecSpec) -> String {
+        let name = { (c: String) in c.uppercased().replacingOccurrences(of: "-", with: " ") }
+        let ike = x.ikeProposals.map { name($0.cipher) }.first ?? "-"
+        let groups = x.dhGroups.map { $0.replacingOccurrences(of: "modp", with: "") }.joined(separator: ", ")
+        return "\(ike), MODP \(groups)"
+    }
+
+    private var pskSummary: String {
+        switch pskState {
+        case nil: return "Checking…"
+        case "found": return "In Keychain"
+        case "rejected": return "Didn't match last time; asked when connecting"
+        case "other-gateway": return "Saved for another gateway; asked when connecting"
+        case "unavailable": return "Keychain unavailable"
+        default: return "Asked when connecting"
         }
     }
 

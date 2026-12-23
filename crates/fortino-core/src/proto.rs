@@ -233,6 +233,8 @@ pub enum ChallengeKind {
     Password,
     /// One-time code (secret).
     Otp,
+    /// The key shared with an IPsec gateway (secret). Saved apart from the password.
+    PresharedKey,
 }
 
 impl ChallengeKind {

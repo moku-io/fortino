@@ -607,6 +607,7 @@ impl Session {
             fct_uid: None,
             debug_ems_sysinfo: profile.spec.debug_ems_sysinfo.clone(),
             wireguard: profile.spec.wireguard.clone(),
+            ipsec: profile.spec.ipsec.clone(),
         });
         let wake = Arc::new(Notify::new());
         g.active = Some(Active {

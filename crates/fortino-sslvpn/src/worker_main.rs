@@ -118,6 +118,7 @@ pub async fn run() -> io::Result<()> {
         ems_tenant,
         fct_uid,
         wireguard,
+        ipsec,
     } = &start
     else {
         return Err(io::Error::other("expected start"));
@@ -134,8 +135,11 @@ pub async fn run() -> io::Result<()> {
             ems: None,
         };
         // WireGuard authenticates the peer by its key and has no certificate to trust.
+        // IPsec authenticates the gateway with the preshared key, likewise.
         let worker: Box<dyn WorkerFactory> = if wireguard.is_some() {
             Box::new(WireGuardWorker::new(devices()))
+        } else if ipsec.is_some() {
+            Box::new(fortino_ipsec::IpsecWorker::new(devices()))
         } else {
             Box::new(NativeWorker {
                 trust: trust_from(ca_file).map_err(|e| format!("trust: {e}"))?,
@@ -156,6 +160,7 @@ pub async fn run() -> io::Result<()> {
                 fct_uid: fct_uid.clone(),
                 debug_ems_sysinfo: Default::default(),
                 wireguard: wireguard.as_deref().cloned(),
+                ipsec: ipsec.as_deref().cloned(),
             },
         ))
     })();

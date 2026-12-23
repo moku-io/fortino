@@ -1,0 +1,28 @@
+[package]
+name = "fortino-proto-ikev2"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "Sans-IO IKEv2 and ESP codecs: messages, payloads, key derivation, AES-GCM, MODP Diffie-Hellman and EAP-MSCHAPv2"
+
+[dependencies]
+thiserror.workspace = true
+zeroize.workspace = true
+sha2.workspace = true
+aes-gcm = "0.10"
+hmac = "0.12"
+sha1 = "0.10"
+md4 = "0.10"
+des = "0.8"
+crypto-bigint = { version = "0.6", features = ["alloc", "zeroize"] }
+rand.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+hex.workspace = true
+
+[lints]
+workspace = true

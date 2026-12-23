@@ -58,6 +58,7 @@ async fn start_with(sc: Scenario, uid: Option<&str>, ems: Option<EmsIdentity>) -
         fct_uid: uid.map(Into::into),
         debug_ems_sysinfo: Default::default(),
         wireguard: None,
+        ipsec: None,
     });
     Rig {
         _mock: mock,
@@ -268,6 +269,7 @@ async fn untrusted_certificate_fails_before_credentials() {
         fct_uid: None,
         debug_ems_sysinfo: Default::default(),
         wireguard: None,
+        ipsec: None,
     });
     loop {
         match next(&mut h).await {

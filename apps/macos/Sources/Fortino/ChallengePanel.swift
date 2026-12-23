@@ -29,6 +29,14 @@ final class ChallengePanelController {
             }
             return
         }
+        if ch.kind == .presharedKey, let model, let p = model.ipsecProfile(for: status) {
+            Task { @MainActor in
+                guard let note = await model.answerPskFromKeychain(profile: p, status: status, challenge: ch),
+                      self.shownId == ch.id, model.status?.challenge?.id == ch.id else { return }
+                self.show(ch, status: status, saved: note)
+            }
+            return
+        }
         show(ch, status: status, saved: nil)
     }
 
@@ -91,6 +99,7 @@ struct ChallengeView: View {
         case .username: return "Username"
         case .password: return "Password"
         case .otp: return "One-time code"
+        case .presharedKey: return "Preshared key"
         }
     }
 
@@ -163,6 +172,25 @@ struct ChallengeView: View {
     }
 
     @ViewBuilder private var savedPasswordNotice: some View {
+        if challenge.kind == .presharedKey {
+            switch saved {
+            case .rejected:
+                notice("The saved preshared key didn't match the gateway's.")
+            case .unavailable:
+                notice("The saved preshared key couldn't be read from your keychain.")
+            case .otherGateway:
+                notice("The saved preshared key is for another gateway, so it wasn't sent.")
+            case .willSave, nil:
+                Text("Your IT department gives you this key. The gateway proves it knows the same key before your password is sent.")
+                    .font(.callout).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        } else {
+            passwordNotice
+        }
+    }
+
+    @ViewBuilder private var passwordNotice: some View {
         switch saved {
         case .rejected:
             notice("The gateway refused the saved password.")
@@ -195,7 +223,9 @@ struct ChallengeView: View {
         case .willSave:
             Toggle("Save in Keychain after connecting", isOn: $remember)
         case .rejected, .otherGateway:
-            Toggle("Replace the saved password after connecting", isOn: $remember)
+            Toggle(challenge.kind == .presharedKey
+                   ? "Replace the saved key after connecting"
+                   : "Replace the saved password after connecting", isOn: $remember)
         case .unavailable, nil:
             EmptyView()
         }

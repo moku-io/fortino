@@ -111,6 +111,7 @@ fn start(devices: &MemoryDevices, port: u16, wg: WireGuardSpec) -> WorkerHandle 
         fct_uid: None,
         debug_ems_sysinfo: Default::default(),
         wireguard: Some(wg),
+        ipsec: None,
     })
 }
 

@@ -3,7 +3,7 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use fortino_config::import::Preview;
-use fortino_config::{DEFAULT_EMS_PORT, Profile, ProfileSpec, WireGuardSpec};
+use fortino_config::{DEFAULT_EMS_PORT, IpsecSpec, Profile, ProfileSpec, WireGuardSpec};
 use fortino_core::proto::{State, Status};
 
 pub fn profile_table(ps: &[Profile]) {
@@ -24,6 +24,8 @@ pub fn profile_table(ps: &[Profile]) {
             .map_or_else(|| "-".into(), ToString::to_string);
         let ems = if p.spec.wireguard.is_some() {
             "(WireGuard)".into()
+        } else if p.spec.ipsec.is_some() {
+            "(IPsec)".into()
         } else {
             ems
         };
@@ -42,6 +44,10 @@ pub fn profile_details(p: &Profile) {
     }
     if let Some(wg) = &s.wireguard {
         wireguard_details(s, wg);
+        return;
+    }
+    if let Some(x) = &s.ipsec {
+        ipsec_details(s, x);
         return;
     }
     println!("Gateway:     {}:{}", e.host, e.port);
@@ -101,6 +107,86 @@ fn wireguard_details(s: &ProfileSpec, wg: &WireGuardSpec) {
         }
     );
     println!("DNS:         {}", s.dns_mode.describe());
+}
+
+fn ipsec_details(s: &ProfileSpec, x: &IpsecSpec) {
+    use fortino_config::ipsec::{cipher_name, prf_name};
+    let list = |v: Vec<String>| {
+        if v.is_empty() {
+            "-".to_owned()
+        } else {
+            v.join(", ")
+        }
+    };
+    println!("Type:        IPsec (IKEv2, preshared key)");
+    println!("Gateway:     {}:{}", s.endpoint.host, s.endpoint.port);
+    println!(
+        "Username:    {}",
+        s.username_hint
+            .as_deref()
+            .unwrap_or(if x.eap { "(ask)" } else { "-" })
+    );
+    println!(
+        "User auth:   {}",
+        if x.eap {
+            "EAP (MS-CHAPv2)"
+        } else {
+            "preshared key only"
+        }
+    );
+    if let Some(id) = &x.local_id {
+        println!("Local ID:    {id}");
+    }
+    if let Some(id) = &x.peer_id {
+        println!("Peer ID:     {id}");
+    }
+    println!(
+        "IKE:         {}; DH {}",
+        list(
+            x.ike_proposals
+                .iter()
+                .map(|p| format!("{}/{}", cipher_name(p.cipher), prf_name(p.prf)))
+                .collect()
+        ),
+        list(x.dh_groups.iter().map(|g| g.id().to_string()).collect())
+    );
+    println!(
+        "ESP:         {}{}",
+        list(
+            x.esp_proposals
+                .iter()
+                .map(|p| cipher_name(p.cipher).to_owned())
+                .collect()
+        ),
+        if x.pfs_groups.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "; PFS DH {}",
+                list(x.pfs_groups.iter().map(|g| g.id().to_string()).collect())
+            )
+        }
+    );
+    println!(
+        "Networks:    {}",
+        list(x.remote_networks.iter().map(ToString::to_string).collect())
+    );
+    if let Some(d) = x.dpd_interval {
+        println!("Liveness:    every {d}s");
+    }
+    println!(
+        "Lifetimes:   IKE {}s, ESP {}s",
+        x.ike_lifetime, x.child_lifetime
+    );
+    println!(
+        "Scope:       {}",
+        match s.ip_policy {
+            fortino_config::IpPolicy::SplitIpv4 => "split IPv4 (the networks above)",
+            fortino_config::IpPolicy::FullIpv4 => "full IPv4 (IPv6 blocked while connected)",
+        }
+    );
+    println!("DNS:         {}", s.dns_mode.describe());
+    println!("Preshared key: see fortino psk status {:?}", s.name);
 }
 
 fn duration(secs: u64) -> String {

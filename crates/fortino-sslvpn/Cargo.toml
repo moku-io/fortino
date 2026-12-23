@@ -16,6 +16,7 @@ fortino-proto-sslvpn.workspace = true
 fortino-tls.workspace = true
 fortino-secret.workspace = true
 fortino-wireguard.workspace = true
+fortino-ipsec.workspace = true
 rustls.workspace = true
 tokio-rustls.workspace = true
 rustls-pki-types = { workspace = true, features = ["std"] }

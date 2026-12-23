@@ -55,6 +55,9 @@ enum Cmd {
     /// Manage a profile's saved password (kept in your login keychain, never by the service).
     #[command(subcommand)]
     Password(PasswordCmd),
+    /// Manage an IPsec profile's saved preshared key (kept in your login keychain).
+    #[command(subcommand)]
+    Psk(PskCmd),
     /// Show or change the daemon's log level (error, warn, info, debug, trace).
     LogLevel {
         /// New level; omit to show the current one.
@@ -170,6 +173,41 @@ enum PasswordCmd {
         /// Account (otherwise the profile's default username).
         #[arg(long)]
         username: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum PskCmd {
+    /// Save an IPsec profile's preshared key. Connecting saves a typed key by itself once the
+    /// gateway proves it.
+    Save {
+        /// Profile name or ID.
+        name: String,
+        /// Read the key from one line of standard input instead of the terminal.
+        #[arg(long)]
+        stdin: bool,
+    },
+    /// Remove an IPsec profile's saved preshared key.
+    Forget {
+        /// Profile name or ID.
+        name: String,
+    },
+    /// Show whether an IPsec profile has a saved preshared key (never the key itself).
+    Status {
+        /// Profile name or ID.
+        name: String,
+    },
+    /// Answer an outstanding preshared-key prompt with the saved key (used by the app).
+    #[command(hide = true)]
+    Answer {
+        /// Profile name or ID.
+        name: String,
+        /// The attempt that asks.
+        #[arg(long)]
+        attempt: String,
+        /// The prompt's ID.
+        #[arg(long)]
+        challenge: String,
     },
 }
 
@@ -402,6 +440,7 @@ async fn run(cli: Cli) -> CmdResult {
         Cmd::Status { watch } => status(&mut client, &cli.socket, watch, json).await,
         Cmd::Disconnect => disconnect(&mut client, json).await,
         Cmd::Password(p) => password(&mut client, p, json).await,
+        Cmd::Psk(p) => psk(&mut client, p, json).await,
         Cmd::LogLevel { level } => log_level(&client, level.as_deref(), json).await,
         Cmd::EmsStatus { server } => ems_status(&client, &server, json).await,
         Cmd::EmsRegister { server } => ems_register(&client, &server, json).await,
@@ -735,6 +774,11 @@ fn apply_edit(p: &Profile, e: EditArgs) -> Result<ProfileSpec, Failure> {
             "a WireGuard profile's routing and keys come from its configuration: change the file and import it again with --replace",
         ));
     }
+    if s.ipsec.is_some() && (e.full_ipv4 || e.split_ipv4) {
+        return Err(invalid(
+            "an IPsec profile's routing comes from its FortiClient configuration: import it again with --replace",
+        ));
+    }
     if let Some(n) = e.rename {
         s.name = n;
     }
@@ -810,6 +854,8 @@ fn require_username_for_saved_password(spec: &ProfileSpec) -> Result<(), Failure
 
 /// Removes a profile's saved password; a failure is reported, not fatal. True when one existed.
 fn forget_saved(profile_id: &str) -> bool {
+    // An IPsec profile's preshared key goes with it.
+    let _ = credstore::open().remove(&saved::psk_id(profile_id));
     match credstore::open().remove(profile_id) {
         Ok(had) => had,
         Err(e) => {
@@ -881,6 +927,21 @@ async fn export(c: &Client, a: ExportArgs, json: bool) -> CmdResult {
             )));
         }
         eprintln!("fortino: note: not exported, because FortiClient has no WireGuard: {names}");
+    }
+    // The export writes SSL VPN connections only; an IPsec profile's source is the
+    // FortiClient file it was imported from.
+    let (specs, ipsec): (Vec<_>, Vec<_>) = specs.into_iter().partition(|s| s.ipsec.is_none());
+    if !ipsec.is_empty() {
+        let names: Vec<&str> = ipsec.iter().map(|s| s.name.as_str()).collect();
+        let names = names.join(", ");
+        if !a.names.is_empty() {
+            return Err(invalid(format!(
+                "the export writes SSL VPN connections only; leave out {names}"
+            )));
+        }
+        eprintln!(
+            "fortino: note: not exported, because the export writes SSL VPN connections only: {names}"
+        );
     }
     let xml = fortino_config::export::to_forticlient_xml(&specs);
     match &a.output {
@@ -1149,6 +1210,7 @@ async fn connect(c: &mut Client, a: ConnectArgs, json: bool) -> CmdResult {
             .filter(|_| p.spec.save_password && a.password_fd.is_none()),
         &saved::gateway(&p.spec),
     );
+    let mut psk_keeper = saved::PskKeeper::new(&p.id.0, &p.spec.name, &saved::gateway(&p.spec));
     // The daemon uses the same rule; a username prompt replaces it.
     let mut username = a.username.clone().or_else(|| p.spec.username_hint.clone());
     let mut note = |n: String| {
@@ -1193,6 +1255,13 @@ async fn connect(c: &mut Client, a: ConnectArgs, json: bool) -> CmdResult {
         match st.state {
             State::Connected => {
                 after_connect(&mut keeper, store, json);
+                match psk_keeper.connected(store) {
+                    Ok(true) if !json => {
+                        eprintln!("Saved the preshared key in {}.", store.location())
+                    }
+                    Ok(_) => {}
+                    Err(e) => eprintln!("fortino: note: could not save the preshared key: {e}"),
+                }
                 if json {
                     println!("{}", serde_json::json!({"v": 1, "status": st}));
                 } else {
@@ -1216,6 +1285,12 @@ async fn connect(c: &mut Client, a: ConnectArgs, json: bool) -> CmdResult {
                             .into(),
                     );
                 }
+                if psk_keeper.finished(store, code) {
+                    note(
+                        "The saved preshared key didn't match the gateway's; the next connection asks for it."
+                            .into(),
+                    );
+                }
                 result_of(&st, &attempt)?;
                 return Err(Failure(ProtoError::new(
                     ErrorCode::BackendFailure,
@@ -1230,6 +1305,7 @@ async fn connect(c: &mut Client, a: ConnectArgs, json: bool) -> CmdResult {
         }
         answered = Some(ch.id.clone());
         keeper.saw_challenge(ch.kind);
+        psk_keeper.saw_challenge(ch.kind);
         let value = match ch.kind {
             ChallengeKind::Username => a.username.clone().map(Ok),
             ChallengeKind::Password => secrets.password().or_else(|| {
@@ -1238,6 +1314,9 @@ async fn connect(c: &mut Client, a: ConnectArgs, json: bool) -> CmdResult {
                     .map(|s| Ok(s.expose().to_owned()))
             }),
             ChallengeKind::Otp => secrets.otp(),
+            ChallengeKind::PresharedKey => psk_keeper
+                .saved_answer(store, &mut note)
+                .map(|s| Ok(s.expose().to_owned())),
         };
         let (value, typed) = match value {
             Some(Ok(v)) => (v, false),
@@ -1300,6 +1379,7 @@ async fn connect(c: &mut Client, a: ConnectArgs, json: bool) -> CmdResult {
                     match ch.kind {
                         ChallengeKind::Username => username = Some(v),
                         ChallengeKind::Password => keeper.typed(username.as_deref(), &v),
+                        ChallengeKind::PresharedKey => psk_keeper.typed(&v),
                         ChallengeKind::Otp => {}
                     }
                 }
@@ -1372,6 +1452,7 @@ fn kind_name(k: ChallengeKind) -> &'static str {
         ChallengeKind::Username => "username",
         ChallengeKind::Password => "password",
         ChallengeKind::Otp => "one-time code",
+        ChallengeKind::PresharedKey => "preshared key",
     }
 }
 
@@ -1633,6 +1714,183 @@ async fn password(c: &mut Client, cmd: PasswordCmd, json: bool) -> CmdResult {
             challenge,
             username,
         } => answer_saved(c, store, &name, &attempt, &challenge, username, json).await?,
+    }
+    Ok(())
+}
+
+async fn psk(c: &mut Client, cmd: PskCmd, json: bool) -> CmdResult {
+    let store = credstore::open();
+    let store = store.as_ref();
+    let ipsec = |p: &fortino_config::Profile| -> Result<(), Failure> {
+        if p.spec.ipsec.is_none() {
+            return Err(Failure(ProtoError::new(
+                ErrorCode::InvalidProfile,
+                format!("{} is not an IPsec profile", p.spec.name),
+            )));
+        }
+        Ok(())
+    };
+    match cmd {
+        PskCmd::Save { name, stdin } => {
+            let p = c.profile_get(&name).await?;
+            ipsec(&p)?;
+            let key = if stdin {
+                read_stdin_line()?
+            } else {
+                zeroize::Zeroizing::new(
+                    ask_here(ChallengeKind::PresharedKey, "Preshared key")
+                        .await?
+                        .ok_or_else(|| {
+                            Failure(ProtoError::new(
+                                ErrorCode::InteractionRequired,
+                                "no terminal: pass --stdin",
+                            ))
+                        })?,
+                )
+            };
+            store
+                .save(
+                    &saved::psk_id(&p.id.0),
+                    &format!("{} (preshared key)", p.spec.name),
+                    saved::PSK_ACCOUNT,
+                    &saved::gateway(&p.spec),
+                    &fortino_secret::Secret::new(key.as_str()),
+                )
+                .map_err(|e| store_failure(&e))?;
+            if json {
+                print_json(&serde_json::json!({"saved": true}));
+            } else {
+                println!("Saved the preshared key in {}.", store.location());
+            }
+        }
+        PskCmd::Forget { name } => {
+            let id = match c.profile_get(&name).await {
+                Ok(p) => p.id.0,
+                Err(e) if e.code == ErrorCode::NotFound && uuid::Uuid::parse_str(&name).is_ok() => {
+                    name
+                }
+                Err(e) => return Err(e.into()),
+            };
+            let had = store
+                .remove(&saved::psk_id(&id))
+                .map_err(|e| store_failure(&e))?;
+            if json {
+                print_json(&serde_json::json!({"removed": had}));
+            } else if had {
+                println!("Removed the saved preshared key.");
+            } else {
+                println!("No saved preshared key.");
+            }
+        }
+        PskCmd::Status { name } => {
+            let p = c.profile_get(&name).await?;
+            ipsec(&p)?;
+            let l = saved::lookup(
+                store,
+                &saved::psk_id(&p.id.0),
+                saved::PSK_ACCOUNT,
+                &saved::gateway(&p.spec),
+            );
+            let reason = l.reason();
+            drop(l);
+            if json {
+                print_json(&serde_json::json!({"state": reason, "location": store.location()}));
+            } else {
+                println!(
+                    "Preshared key: {}",
+                    match reason {
+                        "found" => "saved",
+                        "missing" => "not saved",
+                        "rejected" => "saved, but it didn't match last time, so it is not used",
+                        "other-gateway" => "saved for another gateway, so it is not used",
+                        _ => "unknown (the keychain couldn't be read)",
+                    }
+                );
+            }
+        }
+        PskCmd::Answer {
+            name,
+            attempt,
+            challenge,
+        } => {
+            let report = |answered: bool, reason: &str| {
+                if json {
+                    print_json(&serde_json::json!({"answered": answered, "reason": reason}));
+                } else if answered {
+                    println!("Answered with the saved preshared key.");
+                } else {
+                    println!("Not answered: {reason}.");
+                }
+            };
+            let p = c.profile_get(&name).await?;
+            ipsec(&p)?;
+            let (st, mut rx) = c.subscribe().await?;
+            let asking = st.attempt_id.as_deref() == Some(attempt.as_str())
+                && st.profile_id.as_ref() == Some(&p.id)
+                && st
+                    .challenge
+                    .as_ref()
+                    .is_some_and(|ch| ch.id == challenge && ch.kind == ChallengeKind::PresharedKey);
+            if !asking {
+                report(false, "stale");
+                return Ok(());
+            }
+            let mut keeper = saved::PskKeeper::new(&p.id.0, &p.spec.name, &saved::gateway(&p.spec));
+            keeper.saw_challenge(ChallengeKind::PresharedKey);
+            let Some(secret) = keeper.saved_answer(store, &mut |_| {}) else {
+                let l = saved::lookup(
+                    store,
+                    &saved::psk_id(&p.id.0),
+                    saved::PSK_ACCOUNT,
+                    &saved::gateway(&p.spec),
+                );
+                report(false, l.reason());
+                return Ok(());
+            };
+            match c
+                .respond(&attempt, &challenge, secret.expose().to_owned())
+                .await
+            {
+                Ok(()) => {}
+                Err(e) if e.code == ErrorCode::StaleChallenge => {
+                    report(false, "stale");
+                    return Ok(());
+                }
+                Err(e) => return Err(e.into()),
+            }
+            drop(secret);
+            report(true, "found");
+            // Follows the attempt to mark a key the gateway didn't prove.
+            let _ = tokio::time::timeout(ANSWER_FOLLOW, async {
+                loop {
+                    let st = match rx.recv().await {
+                        Some(Event::Status { status }) => *status,
+                        Some(Event::ResyncRequired) => c.status().await?,
+                        None => return Ok::<_, ProtoError>(()),
+                    };
+                    if st.attempt_id.as_deref() != Some(attempt.as_str()) {
+                        continue;
+                    }
+                    if let Some(ch) = st.challenge.as_ref().filter(|ch| ch.id != challenge) {
+                        keeper.saw_challenge(ch.kind);
+                    }
+                    match st.state {
+                        State::Connected => return Ok(()),
+                        State::Idle | State::RecoveryRequired => {
+                            let code = st
+                                .last_result
+                                .as_ref()
+                                .filter(|r| r.attempt_id == attempt)
+                                .and_then(|r| r.code);
+                            keeper.finished(store, code);
+                            return Ok(());
+                        }
+                        _ => {}
+                    }
+                }
+            })
+            .await;
+        }
     }
     Ok(())
 }

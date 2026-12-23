@@ -37,6 +37,13 @@ struct PendingPasswordSave {
     let password: String
 }
 
+/// A typed preshared key waiting for the gateway to prove it before it is saved.
+struct PendingPskSave {
+    let attempt: String
+    let profileId: String
+    let key: String
+}
+
 private struct CLIEnvelope<T: Decodable>: Decodable {
     var result: T?
     var error: ProtoError?
@@ -86,6 +93,38 @@ extension AppModel {
         }
     }
 
+    /// Answers an IPsec preshared-key prompt with the saved key. Returns nil when it was
+    /// answered, else why not. Unlike a password, a key is always saved and used: it belongs to
+    /// the gateway, not to the user.
+    func answerPskFromKeychain(profile: Profile, status: Status, challenge: Challenge) async -> SavedPasswordNote? {
+        guard let attempt = status.attemptId else { return .unavailable }
+        let (_, out, _) = await runCLI(["psk", "answer", profile.id, "--attempt", attempt, "--challenge", challenge.id])
+        guard let r = (try? JSONDecoder().decode(CLIEnvelope<AnswerResult>.self, from: out))?.result else {
+            return .unavailable
+        }
+        if r.answered { return nil }
+        switch r.reason {
+        case "rejected": return .rejected
+        case "other-gateway": return .otherGateway
+        case "unavailable": return .unavailable
+        default: return .willSave
+        }
+    }
+
+    /// What the keychain holds for an IPsec profile's preshared key: found, missing, rejected,
+    /// other-gateway or unavailable.
+    func pskStatus(_ profileId: String) async -> String {
+        struct State: Decodable { var state: String }
+        let (_, out, _) = await runCLI(["psk", "status", profileId])
+        return (try? JSONDecoder().decode(CLIEnvelope<State>.self, from: out))?.result?.state ?? "unavailable"
+    }
+
+    /// The IPsec profile of `status`'s attempt, when this app started it.
+    func ipsecProfile(for status: Status) -> Profile? {
+        guard status.attemptId != nil, status.attemptId == ownAttempt else { return nil }
+        return profiles.first { $0.id == status.profileId && $0.spec.ipsec != nil }
+    }
+
     /// Remembers an answer typed in the sign-in panel for the current attempt.
     func noteTyped(_ kind: ChallengeKind, value: String, savePassword: Bool) {
         guard let st = status, let attempt = st.attemptId else { return }
@@ -102,6 +141,34 @@ extension AppModel {
                                                       password: value)
         case .otp:
             break
+        case .presharedKey:
+            guard savePassword, let p = profiles.first(where: { $0.id == st.profileId }) else {
+                pendingPskSave = nil
+                return
+            }
+            pendingPskSave = PendingPskSave(attempt: attempt, profileId: p.id, key: value)
+        }
+    }
+
+    /// Saves a typed preshared key once the gateway proved it: it asked for the password, or the
+    /// tunnel came up. Drops it when the attempt ends first.
+    func settlePendingPsk(_ s: Status) {
+        guard let pending = pendingPskSave else { return }
+        if s.attemptId != pending.attempt || s.state == .idle || s.state == .recoveryRequired {
+            pendingPskSave = nil
+            return
+        }
+        let proven = s.state == .connected
+            || (s.challenge.map { $0.kind == .password || $0.kind == .username } ?? false)
+        guard proven else { return }
+        pendingPskSave = nil
+        Task {
+            let (code, out, err) = await runCLI(["psk", "save", pending.profileId, "--stdin"],
+                                                input: Data((pending.key + "\n").utf8))
+            if code != 0 {
+                actionError = "The preshared key could not be saved: "
+                    + (cliFailure(stdout: out, stderr: err) ?? "the fortino command failed.")
+            }
         }
     }
 

@@ -70,6 +70,9 @@ pub enum DaemonMsg {
         /// WireGuard settings: the worker then runs a WireGuard tunnel to `host:port`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         wireguard: Option<Box<fortino_config::WireGuardSpec>>,
+        /// IPsec settings: the worker then runs IKEv2 and ESP to `host:port`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ipsec: Option<Box<fortino_config::IpsecSpec>>,
     },
     /// Answer to a challenge. `value` is secret.
     Respond {

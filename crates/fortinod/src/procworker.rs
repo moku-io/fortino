@@ -316,6 +316,7 @@ impl ProcessWorker {
             ems_tenant: cfg.ems.as_ref().map(|e| e.tenant.clone()),
             fct_uid: cfg.fct_uid.clone(),
             wireguard: cfg.wireguard.clone().map(Box::new),
+            ipsec: cfg.ipsec.clone().map(Box::new),
         };
         if !send(&mut wr, &start).await {
             reap(&mut child, pgid, false).await;

@@ -93,6 +93,7 @@ async fn main() -> io::Result<()> {
         fct_uid: None,
         debug_ems_sysinfo: Default::default(),
         wireguard: None,
+        ipsec: None,
     });
     let wire_attempt = if misbehave == "stale-attempt" {
         "someone-else".to_owned()

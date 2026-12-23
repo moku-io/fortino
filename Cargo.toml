@@ -33,6 +33,8 @@ fortino-sslvpn = { path = "crates/fortino-sslvpn" }
 fortino-ems = { path = "crates/fortino-ems" }
 fortino-tls = { path = "crates/fortino-tls" }
 fortino-wireguard = { path = "crates/fortino-wireguard" }
+fortino-proto-ikev2 = { path = "crates/fortino-proto-ikev2" }
+fortino-ipsec = { path = "crates/fortino-ipsec" }
 
 thiserror = "2"
 tracing = "0.1"

@@ -18,6 +18,9 @@ pub fn gateway(spec: &ProfileSpec) -> String {
     if let Some(wg) = &spec.wireguard {
         return format!("wireguard:{}", wg.peer_public_key);
     }
+    if spec.ipsec.is_some() {
+        return format!("ipsec:{}:{}", spec.endpoint.host, spec.endpoint.port);
+    }
     let e = &spec.endpoint;
     match &e.realm {
         Some(r) => format!("{}:{}/{r}", e.host, e.port),
@@ -232,6 +235,120 @@ impl Keeper {
     }
 }
 
+/// The item an IPsec profile's preshared key is saved under, next to its password.
+pub fn psk_id(profile_id: &str) -> String {
+    format!("{profile_id}.psk")
+}
+
+/// The account name of a saved preshared key.
+pub const PSK_ACCOUNT: &str = "preshared-key";
+
+/// Tracks one attempt's preshared key. Unlike a password it is always saved once the gateway
+/// proves it: it identifies the gateway, not the user, and nobody types it from memory.
+#[derive(Debug)]
+pub struct PskKeeper {
+    id: String,
+    label: String,
+    gateway: String,
+    /// The key was asked for in this attempt.
+    asked: bool,
+    /// The saved key was sent.
+    sent_saved: bool,
+    typed: Option<Secret>,
+    /// The gateway proved the key (it asked for more, or the tunnel came up).
+    accepted: bool,
+}
+
+impl PskKeeper {
+    /// A keeper for `profile_id`'s key.
+    pub fn new(profile_id: &str, label: &str, gateway: &str) -> Self {
+        Self {
+            id: psk_id(profile_id),
+            label: format!("{label} (preshared key)"),
+            gateway: gateway.to_owned(),
+            asked: false,
+            sent_saved: false,
+            typed: None,
+            accepted: false,
+        }
+    }
+
+    /// A prompt appeared. One after the key means the gateway proved it.
+    pub fn saw_challenge(&mut self, kind: ChallengeKind) {
+        if kind == ChallengeKind::PresharedKey {
+            self.asked = true;
+        } else if self.asked {
+            self.accepted = true;
+        }
+    }
+
+    /// The saved key, if there is a usable one and it wasn't sent in this attempt.
+    pub fn saved_answer(
+        &mut self,
+        store: &dyn CredentialStore,
+        note: &mut dyn FnMut(String),
+    ) -> Option<Secret> {
+        if self.sent_saved {
+            return None;
+        }
+        match lookup(store, &self.id, PSK_ACCOUNT, &self.gateway) {
+            Lookup::Found(s) => {
+                self.sent_saved = true;
+                Some(s)
+            }
+            Lookup::Missing => None,
+            Lookup::OtherGateway => {
+                note("The saved preshared key is for another gateway; type it.".into());
+                None
+            }
+            Lookup::Rejected => {
+                note("The saved preshared key didn't match last time; type it again.".into());
+                None
+            }
+            Lookup::Unavailable(e) => {
+                note(format!("Could not read the saved preshared key: {e}."));
+                None
+            }
+        }
+    }
+
+    /// Remembers a typed key, to save once the gateway proved it.
+    pub fn typed(&mut self, key: &str) {
+        if !key.is_empty() {
+            self.typed = Some(Secret::new(key));
+        }
+    }
+
+    /// The tunnel is up: saves a typed key. Returns whether one was saved.
+    pub fn connected(&mut self, store: &dyn CredentialStore) -> Result<bool, StoreError> {
+        self.accepted = true;
+        self.save_if_accepted(store)
+    }
+
+    fn save_if_accepted(&mut self, store: &dyn CredentialStore) -> Result<bool, StoreError> {
+        match self.typed.take() {
+            Some(k) if self.accepted => store
+                .save(&self.id, &self.label, PSK_ACCOUNT, &self.gateway, &k)
+                .map(|()| true),
+            other => {
+                self.typed = other;
+                Ok(false)
+            }
+        }
+    }
+
+    /// The attempt ended with `code`. A key the gateway proved is saved even if the user's
+    /// credentials then failed; a saved key refused before anything else was asked is marked
+    /// rejected (returns true).
+    pub fn finished(&mut self, store: &dyn CredentialStore, code: Option<ErrorCode>) -> bool {
+        let _ = self.save_if_accepted(store);
+        if !self.sent_saved || self.accepted || code != Some(ErrorCode::AuthDenied) {
+            return false;
+        }
+        store.mark_rejected(&self.id, PSK_ACCOUNT).is_ok()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -354,5 +471,36 @@ mod tests {
         assert!(!k.finished(&s, Some(ErrorCode::TransportFailure)));
         assert!(!k.finished(&s, None));
         assert!(!s.info("p").unwrap().unwrap().rejected);
+    }
+
+    #[test]
+    fn preshared_key_is_saved_once_proven_and_marked_when_refused() {
+        let s = MemoryStore::default();
+        let gw = "ipsec:vpn.example.org:500";
+        let mut k = PskKeeper::new("p", "P", gw);
+        k.saw_challenge(ChallengeKind::PresharedKey);
+        assert!(k.saved_answer(&s, &mut quiet()).is_none());
+        k.typed("key");
+        // The gateway proved it, then refused the password: the key is kept anyway.
+        k.saw_challenge(ChallengeKind::Password);
+        assert!(!k.finished(&s, Some(ErrorCode::AuthDenied)));
+        let mut k = PskKeeper::new("p", "P", gw);
+        k.saw_challenge(ChallengeKind::PresharedKey);
+        assert_eq!(k.saved_answer(&s, &mut quiet()).unwrap().expose(), "key");
+        // Refused before anything else: marked, and not offered again.
+        assert!(k.finished(&s, Some(ErrorCode::AuthDenied)));
+        let mut k = PskKeeper::new("p", "P", gw);
+        let mut notes = Vec::new();
+        assert!(k.saved_answer(&s, &mut |n| notes.push(n)).is_none());
+        assert!(notes[0].contains("didn't match"));
+        k.typed("new");
+        assert!(k.connected(&s).unwrap());
+        // A key typed for an unproven gateway is never saved.
+        let s = MemoryStore::default();
+        let mut k = PskKeeper::new("q", "Q", gw);
+        k.saw_challenge(ChallengeKind::PresharedKey);
+        k.typed("guess");
+        assert!(!k.finished(&s, Some(ErrorCode::AuthDenied)));
+        assert!(s.info(&psk_id("q")).unwrap().is_none());
     }
 }

@@ -191,6 +191,20 @@ if let d0 = try? JSONEncoder().encode(spec),
     check(false, "save password encodes")
 }
 
+// IPsec: the settings survive decoding and encoding, and the key prompt decodes.
+let ipsecJson = #"{"name":"office","endpoint":{"host":"vpn.example.org","port":500},"credentialMode":"password","ipPolicy":"full-ipv4","trustId":"system","ipsec":{"ikeProposals":[{"cipher":"aes256-gcm","prf":"hmac-sha256"}],"dhGroups":["modp3072"],"espProposals":[{"cipher":"aes256-gcm"}],"pfsGroups":["modp3072"],"eap":true,"remoteNetworks":["0.0.0.0/0"],"dpdInterval":5,"ikeLifetime":86400,"childLifetime":28800}}"#
+if let s = try? JSONDecoder().decode(ProfileSpec.self, from: Data(ipsecJson.utf8)),
+   let again = try? JSONEncoder().encode(s),
+   let o = try? JSONSerialization.jsonObject(with: again) as? [String: Any],
+   let x = o["ipsec"] as? [String: Any] {
+    check(x["dhGroups"] as? [String] == ["modp3072"] && x["eap"] as? Bool == true, "IPsec settings round-trip")
+    check(x["localId"] == nil, "unset IPsec settings omitted")
+} else {
+    check(false, "IPsec profile decodes")
+}
+check((try? JSONDecoder().decode(ChallengeKind.self, from: Data(#""preshared-key""#.utf8))) == .presharedKey,
+      "preshared-key prompt decodes")
+
 // WireGuard: the settings survive decoding and encoding, and SSL VPN profiles don't have them.
 let wgJson = #"{"name":"office","usernameHint":"k","endpoint":{"host":"wg.example.org","port":51820},"credentialMode":"password","ipPolicy":"split-ipv4","savePassword":true,"trustId":"system","wireguard":{"peerPublicKey":"p","address":"10.8.0.2","allowedIps":["10.8.0.0/24"],"presharedKey":true}}"#
 if let w = try? JSONDecoder().decode(ProfileSpec.self, from: Data(wgJson.utf8)),

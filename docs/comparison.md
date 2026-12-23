@@ -24,6 +24,7 @@ Fortino is still in development: the table shows **target** behaviour for Fortin
 | IPv6 block during IPv4 tunnels | Yes (reject routes, not yet live-tested) | No | Via script | Yes |
 | Network rollback after crash | Yes (write-ahead journal) | Partial | Script-dependent | Yes |
 | WireGuard | Experimental: one peer, IPv4, imported from a `wg-quick` file | No | No | No |
+| IPsec IKEv2 | Experimental: preshared key, optional EAP-MSCHAPv2, imported from FortiClient | No | No | Yes |
 | macOS app | Native SwiftUI menu bar | Third-party GUIs | OpenConnect-GUI | Yes |
 | Headless CLI | Yes (`fortino`) | Yes | Yes | Limited |
 | Security suite (AV, web filter, ZTNA…) | No (out of scope) | No | No | Paid editions |

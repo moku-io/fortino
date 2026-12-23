@@ -53,7 +53,7 @@ pub enum ImportError {
 /// An entry that could not be parsed at all.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Rejected {
-    /// 1-based position among SSL VPN connections.
+    /// 1-based position among the file's connections, SSL VPN first, then IPsec.
     pub ordinal: usize,
     /// Field name.
     pub field: String,
@@ -70,7 +70,7 @@ impl fmt::Display for Rejected {
 /// One parsed connection.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct PreviewEntry {
-    /// 1-based position among SSL VPN connections.
+    /// 1-based position among the file's connections, SSL VPN first, then IPsec.
     pub ordinal: usize,
     /// The profile that would be created.
     pub spec: ProfileSpec,
@@ -98,7 +98,8 @@ pub struct Preview {
     pub entries: Vec<PreviewEntry>,
     /// Entries that could not be parsed.
     pub rejected: Vec<Rejected>,
-    /// IPsec connections ignored.
+    /// IPsec connections ignored: none since IPsec connections are imported; kept so an older
+    /// app reading the preview still finds it.
     pub excluded_ipsec: usize,
     /// File-level notes.
     pub notes: Vec<String>,
@@ -112,18 +113,18 @@ impl Preview {
 }
 
 #[derive(Debug, Default)]
-struct Node {
-    name: String,
-    text: String,
-    children: Vec<Node>,
+pub(crate) struct Node {
+    pub(crate) name: String,
+    pub(crate) text: String,
+    pub(crate) children: Vec<Node>,
 }
 
 impl Node {
-    fn child(&self, name: &str) -> Option<&Node> {
+    pub(crate) fn child(&self, name: &str) -> Option<&Node> {
         self.children.iter().find(|c| c.name == name)
     }
 
-    fn all<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a Node> + 'a {
+    pub(crate) fn all<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a Node> + 'a {
         self.children.iter().filter(move |c| c.name == name)
     }
 
@@ -209,7 +210,7 @@ fn parse_tree(bytes: &[u8]) -> Result<Node, ImportError> {
 }
 
 /// Parses a boolean that must be exactly 0 or 1 after trimming.
-fn bool01(n: &Node) -> Result<bool, &'static str> {
+pub(crate) fn bool01(n: &Node) -> Result<bool, &'static str> {
     match n.text.trim() {
         "0" => Ok(false),
         "1" => Ok(true),
@@ -349,15 +350,30 @@ const KNOWN_OPTIONS: &[&str] = &[
 /// Parses an export into a preview.
 pub fn parse(bytes: &[u8]) -> Result<Preview, ImportError> {
     let root = parse_tree(bytes)?;
-    let mut p = Preview {
-        excluded_ipsec: root
-            .path(&["vpn", "ipsec", "connections"])
-            .map_or(0, |c| c.all("connection").count()),
-        ..Preview::default()
-    };
-    let Some(ssl) = root.path(&["vpn", "sslvpn"]) else {
-        return Ok(p);
-    };
+    let mut p = Preview::default();
+    if let Some(ssl) = root.path(&["vpn", "sslvpn"]) {
+        parse_sslvpn(ssl, &mut p)?;
+    }
+    // Earlier exports name the section `ipsec`, current ones `ipsecvpn`.
+    for section in ["ipsecvpn", "ipsec"] {
+        if let Some(ipsec) = root.path(&["vpn", section]) {
+            crate::ipsec_import::parse_section(ipsec, &mut p)?;
+        }
+    }
+    // Two entries with the same normalized name are ambiguous: both must be renamed.
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    for e in &p.entries {
+        *counts.entry(name_key(&e.spec.name)).or_default() += 1;
+    }
+    for e in &mut p.entries {
+        if counts.get(&name_key(&e.spec.name)).copied().unwrap_or(0) > 1 && e.blocked.is_none() {
+            e.blocked = Some("duplicate_name_rename_required".into());
+        }
+    }
+    Ok(p)
+}
+
+fn parse_sslvpn(ssl: &Node, p: &mut Preview) -> Result<(), ImportError> {
     let opts = ssl.child("options");
     let mut disabled = false;
     let mut shared_warnings = Vec::new();
@@ -408,20 +424,10 @@ pub fn parse(bytes: &[u8]) -> Result<Preview, ImportError> {
             }),
         }
     }
-    // Two entries with the same normalized name are ambiguous: both must be renamed.
-    let mut counts: HashMap<String, usize> = HashMap::new();
-    for e in &p.entries {
-        *counts.entry(name_key(&e.spec.name)).or_default() += 1;
-    }
-    for e in &mut p.entries {
-        if counts.get(&name_key(&e.spec.name)).copied().unwrap_or(0) > 1 && e.blocked.is_none() {
-            e.blocked = Some("duplicate_name_rename_required".into());
-        }
-    }
-    Ok(p)
+    Ok(())
 }
 
-type EntryErr = (&'static str, &'static str);
+pub(crate) type EntryErr = (&'static str, &'static str);
 
 /// SHA-256 of the exact serialized empty certificate selection for a macOS export.
 /// Its meaning was checked against the corresponding local profiles.
@@ -590,7 +596,10 @@ mod tests {
         assert_eq!(e[0].spec.endpoint.port, 443);
         assert_eq!(e[0].spec.endpoint.realm, None);
         assert_eq!(p.entries[1].skipped.as_deref(), Some("saml_unsupported"));
-        assert_eq!(p.excluded_ipsec, 1);
+        // An IPsec connection without a server can't be read.
+        assert_eq!(p.rejected.len(), 1);
+        assert_eq!(p.rejected[0].ordinal, 3);
+        assert_eq!(p.excluded_ipsec, 0);
     }
 
     #[test]

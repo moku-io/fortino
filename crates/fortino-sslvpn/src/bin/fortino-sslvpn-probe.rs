@@ -505,6 +505,7 @@ async fn run() -> Result<(), String> {
         fct_uid,
         debug_ems_sysinfo: Default::default(),
         wireguard: None,
+        ipsec: None,
     });
 
     let started = std::time::Instant::now();
@@ -560,7 +561,8 @@ async fn run() -> Result<(), String> {
                             continue;
                         }
                     },
-                    ChallengeKind::Username => {
+                    // The probe drives SSL VPN gateways only.
+                    ChallengeKind::Username | ChallengeKind::PresharedKey => {
                         let _ = h.commands.send(WorkerCommand::Stop).await;
                         continue;
                     }

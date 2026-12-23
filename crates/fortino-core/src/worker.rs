@@ -52,6 +52,8 @@ pub struct WorkerConfig {
     pub debug_ems_sysinfo: std::collections::BTreeMap<String, String>,
     /// WireGuard settings; `None` for a FortiGate SSL VPN.
     pub wireguard: Option<fortino_config::WireGuardSpec>,
+    /// IPsec settings; `None` for a FortiGate SSL VPN.
+    pub ipsec: Option<fortino_config::IpsecSpec>,
 }
 
 /// Worker progress stages.
@@ -354,6 +356,15 @@ impl FakeRun {
         }
         self.emit(WorkerEvent::Stage(WorkerStage::Authenticating))
             .await?;
+        // The fake IPsec gateway takes any preshared key before the user signs in.
+        if cfg.ipsec.is_some() {
+            let psk = self
+                .ask(ChallengeKind::PresharedKey, "Preshared key")
+                .await?;
+            if psk.is_empty() {
+                return Err(fail(ErrorCode::AuthDenied, "preshared key required"));
+            }
+        }
         if cfg.username.is_none() {
             let u = self.ask(ChallengeKind::Username, "Username").await?;
             if u.is_empty() {
@@ -446,6 +457,7 @@ mod tests {
             fct_uid: None,
             debug_ems_sysinfo: Default::default(),
             wireguard: None,
+            ipsec: None,
         }
     }
 

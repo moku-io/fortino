@@ -329,6 +329,10 @@ pub struct ProfileSpec {
     /// [`crate::wireguard`]). `None` is a FortiGate SSL VPN profile.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wireguard: Option<crate::wireguard::WireGuardSpec>,
+    /// Set for an IPsec (IKEv2) profile: `endpoint` is then the gateway's IKE address and port,
+    /// `username_hint` the EAP account (see [`crate::ipsec`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ipsec: Option<crate::ipsec::IpsecSpec>,
 }
 
 /// Deserializes a map, refusing a key given twice: serde would keep the last one silently,
@@ -460,6 +464,7 @@ impl ProfileSpec {
             trust_id: default_trust(),
             debug_ems_sysinfo: BTreeMap::new(),
             wireguard: None,
+            ipsec: None,
         }
     }
 
@@ -519,12 +524,31 @@ impl ProfileSpec {
             ip_policy = wg.ip_policy();
             wireguard = Some(wg);
         }
+        let mut ipsec = None;
+        if let Some(ip) = self.ipsec {
+            if wireguard.is_some() {
+                return Err(FieldError::new("ipsec", "conflicts_with_wireguard"));
+            }
+            if self.endpoint.realm.is_some() {
+                return Err(FieldError::new("endpoint.realm", "not_for_ipsec"));
+            }
+            if self.endpoint.ems.is_some() {
+                return Err(FieldError::new("endpoint.ems", "not_for_ipsec"));
+            }
+            if !self.debug_ems_sysinfo.is_empty() {
+                return Err(FieldError::new("debugEmsSysinfo", "not_for_ipsec"));
+            }
+            let ip = ip.validate()?;
+            ip_policy = ip.ip_policy();
+            ipsec = Some(ip);
+        }
         Ok(Self {
             name,
             description,
             username_hint,
             ip_policy,
             wireguard,
+            ipsec,
             ..self
         })
     }

@@ -49,6 +49,8 @@ final class AppModel: ObservableObject {
     var typedUsername: (attempt: String, value: String)?
     /// A typed password to save once its attempt connects. See SavedPasswords.swift.
     var pendingPasswordSave: PendingPasswordSave?
+    /// A typed preshared key to save once the gateway proved it. See SavedPasswords.swift.
+    var pendingPskSave: PendingPskSave?
     /// The attempt whose password prompt the keychain answered.
     @Published var keychainAnsweredAttempt: String?
     /// The last attempt this app started. Only its password prompt is answered from the
@@ -225,6 +227,7 @@ final class AppModel: ObservableObject {
         let changed = status?.state != s.state
         status = s
         settlePendingPassword(s)
+        settlePendingPsk(s)
         challenges.update(status: s)
         // Keepalives run while connected, so the EMS state moves on connect and disconnect.
         if changed && (s.state == .connected || s.state == .idle) {

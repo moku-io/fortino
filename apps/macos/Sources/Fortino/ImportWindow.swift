@@ -136,7 +136,7 @@ struct ImportWindow: View {
                     .frame(maxWidth: 420)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            Text("Profiles are checked before anything is saved. FortiClient passwords and scripts are never imported; a WireGuard private key goes to your login keychain.")
+            Text("Profiles are checked before anything is saved. FortiClient passwords, preshared keys and scripts are never imported; you type an IPsec preshared key once when you connect. A WireGuard private key goes to your login keychain.")
                 .font(.footnote)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
@@ -203,7 +203,7 @@ struct ImportWindow: View {
                         }
                         if p.excluded_ipsec > 0 {
                             notImportedRow(plural(p.excluded_ipsec, "IPsec connection", "IPsec connections"),
-                                           "Fortino doesn't support IPsec.",
+                                           "These IPsec connections can't be imported.",
                                            symbol: "minus.circle", tint: .secondary)
                         }
                         ForEach(p.notes, id: \.self) { n in
@@ -289,6 +289,7 @@ struct ImportWindow: View {
     private func endpoint(_ e: PreviewEntry) -> String {
         let ep = e.spec.endpoint
         if e.spec.wireguard != nil { return "WireGuard · \(ep.host):\(ep.port)" }
+        if e.spec.ipsec != nil { return "IPsec · \(ep.host):\(ep.port)" }
         let port = ep.port == 443 ? "" : ":\(ep.port)"
         return ep.host + port + (ep.realm.map { " · realm \($0)" } ?? "")
     }
@@ -318,6 +319,8 @@ struct ImportWindow: View {
                         .disabled(!on)
                         .help(e.spec.wireguard != nil
                               ? "Replace the existing profile, including its keys, with this one."
+                              : e.spec.ipsec != nil
+                              ? "Replace the existing profile, including its algorithms and networks, with this one."
                               : "Replace the existing profile with this one. Its username, routing and DNS choices stay; a saved password is removed if the gateway changes.")
                 }
             }
@@ -335,7 +338,7 @@ struct ImportWindow: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
-                if on && e.spec.wireguard == nil {
+                if on && e.spec.wireguard == nil && e.spec.ipsec == nil {
                     HStack {
                         Text("EMS server").font(.callout).foregroundStyle(.secondary)
                         TextField("Optional, e.g. ems.example.com", text: Binding(
@@ -374,7 +377,7 @@ struct ImportWindow: View {
         let eligible = p.entries.filter(\.eligible).count
         var parts = [p.entries.contains { $0.spec.wireguard != nil }
             ? "WireGuard configuration"
-            : plural(total, "SSL VPN connection", "SSL VPN connections")]
+            : plural(total, "connection", "connections")]
         if eligible < total { parts.append("\(eligible) can be imported") }
         parts.append("\(selected.count) selected")
         return parts.joined(separator: " · ")
