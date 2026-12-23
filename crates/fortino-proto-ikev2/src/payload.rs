@@ -32,6 +32,9 @@ pub mod notify {
     pub const INITIAL_CONTACT: u16 = 16384;
     /// NAT detection: hash of the sender's address.
     pub const NAT_DETECTION_SOURCE_IP: u16 = 16388;
+    /// Private type: one byte naming which of its tunnels the client wants, on a gateway where
+    /// several share an address. Such a gateway doesn't answer an IKE_SA_INIT without it.
+    pub const NETWORK_ID: u16 = 61520;
     /// NAT detection: hash of the receiver's address.
     pub const NAT_DETECTION_DESTINATION_IP: u16 = 16389;
     /// Cookie challenge.

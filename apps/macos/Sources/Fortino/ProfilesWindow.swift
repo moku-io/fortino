@@ -414,6 +414,11 @@ struct Draft {
     var username = ""
     var description = ""
     var policy: IpPolicy = .splitIpv4
+    /// The profile's own networks, as typed; used with split routing, and in an IPsec profile
+    /// in place of its configuration's.
+    var routes = ""
+    var isIpsec = false
+    var usesRoutes: Bool { isIpsec || policy == .splitIpv4 }
     var dns: DnsMode = .gateway
     var savePassword = false
     var signIn: CredentialMode = .password
@@ -432,6 +437,8 @@ struct Draft {
         username = s.usernameHint ?? ""
         description = s.description ?? ""
         policy = s.ipPolicy
+        isIpsec = s.ipsec != nil
+        routes = (s.routes ?? []).joined(separator: ", ")
         dns = s.dnsMode ?? .gateway
         savePassword = s.savePassword ?? false
         signIn = s.signIn
@@ -446,6 +453,7 @@ struct Draft {
         if case let .failure(err) = parseEms(ems) { e["ems"] = err.message }
         if case let .error(m) = checkRealm(realm) { e["realm"] = m }
         if savePassword && signIn == .password && !hasUsername { e["username"] = "Required while Save password is on." }
+        if usesRoutes, case let .failure(err) = parseRoutes(routes) { e["routes"] = err.message }
         if let m = debugOverridesError(debugOverrides) { e["debug"] = m }
         return e
     }
@@ -466,6 +474,7 @@ struct Draft {
     static func normalized(_ spec: ProfileSpec) -> ProfileSpec {
         var s = spec
         if s.dnsMode == .gateway { s.dnsMode = nil }
+        if s.routes?.isEmpty == true { s.routes = nil }
         if s.savePassword == false { s.savePassword = nil }
         if s.debugEmsSysinfo?.isEmpty == true { s.debugEmsSysinfo = nil }
         return s
@@ -484,6 +493,12 @@ struct Draft {
         s.usernameHint = t(username)
         s.description = t(description)
         s.ipPolicy = policy
+        if usesRoutes, s.wireguard == nil,
+           case let .success(nets) = parseRoutes(routes), !nets.isEmpty {
+            s.routes = nets
+        } else {
+            s.routes = nil
+        }
         s.dnsMode = dns == .gateway ? nil : dns
         s.savePassword = savePassword && signIn == .password ? true : nil
         // Keep a method this app doesn't know unless the user picked another one.
@@ -512,7 +527,7 @@ struct ProfileEditor: View {
     @State private var editorId = UUID()
     @FocusState private var focus: Field?
 
-    enum Field: Hashable { case name, host, port, ems, realm, username }
+    enum Field: Hashable { case name, host, port, ems, realm, username, routes }
 
     /// What deleting `p` also removes, and the choice about its EMS.
     private func deleteNotes(_ p: Profile) -> String {
@@ -660,7 +675,7 @@ struct ProfileEditor: View {
         } header: {
             Text("Gateway")
         } footer: {
-            footnote("The preshared key is asked for when you first connect, then kept in your login keychain. To change the algorithms or networks, import the FortiClient configuration again and choose Replace.")
+            footnote("The preshared key is asked for when you first connect, then kept in your login keychain. To change the algorithms, import the FortiClient configuration again and choose Replace.")
         }
         Section {
             field("Name", text: $draft.name, key: "name", focus: .name, prompt: "Required")
@@ -693,14 +708,18 @@ struct ProfileEditor: View {
             }
         }
         Section {
+            field("Networks", text: $draft.routes, key: "routes", focus: .routes,
+                  prompt: "As the configuration sets them")
             Picker("DNS", selection: $draft.dns) {
                 ForEach(DnsMode.allCases) { Text($0.label).tag($0) }
             }
         } header: {
             Text("Network")
         } footer: {
-            footnote(draft.policy == .fullIpv4
-                     ? "All IPv4 traffic goes through the tunnel. IPv6 is blocked while connected."
+            footnote(!draft.routes.trimmingCharacters(in: .whitespaces).isEmpty
+                     ? "Only these networks go through the tunnel, for example 10.0.0.0/8. Leave Networks empty to use the configuration's. IPv6 traffic is never sent through the tunnel."
+                     : x.remoteNetworks.contains { $0.hasSuffix("/0") }
+                     ? "All IPv4 traffic goes through the tunnel and IPv6 is blocked while connected. To send only some networks, enter them in Networks, for example 10.0.0.0/8."
                      : "Only the networks above, and those the gateway adds, go through the tunnel. IPv6 traffic is never sent through it.")
         }
     }
@@ -809,6 +828,10 @@ struct ProfileEditor: View {
             Picker("Routing", selection: $draft.policy) {
                 ForEach(IpPolicy.allCases) { Text($0.label).tag($0) }
             }
+            if draft.policy == .splitIpv4 {
+                field("Networks", text: $draft.routes, key: "routes", focus: .routes,
+                      prompt: "As the gateway sets them")
+            }
             Picker("DNS", selection: $draft.dns) {
                 ForEach(DnsMode.allCases) { Text($0.label).tag($0) }
             }
@@ -816,6 +839,9 @@ struct ProfileEditor: View {
             Text("Network")
         } footer: {
             VStack(alignment: .leading, spacing: 4) {
+                if draft.policy == .splitIpv4 {
+                    Text("Only these networks go through the VPN, for example 10.0.0.0/8. Leave Networks empty to use the gateway's list.")
+                }
                 if draft.dns == .local {
                     Text("This Mac's DNS answers every name. Names only the VPN's DNS knows won't resolve.")
                 }

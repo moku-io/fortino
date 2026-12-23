@@ -16,7 +16,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use fortino_config::ipsec::{Cipher, Prf as CfgPrf};
-use fortino_config::{CredentialMode, Host, IpsecSpec};
+use fortino_config::{CredentialMode, Host, IpPolicy, IpsecSpec};
 use fortino_core::ErrorCode;
 use fortino_core::proto::ChallengeKind;
 use fortino_core::worker::{
@@ -274,6 +274,7 @@ fn engine_config(spec: &IpsecSpec, local_id: String, gateway: SocketAddrV4) -> i
         pfs_groups: spec.pfs_groups.iter().map(|g| g.id()).collect(),
         local_id,
         peer_id: spec.peer_id.clone(),
+        network_id: spec.network_id,
         eap: spec.eap,
         gateway,
     }
@@ -517,6 +518,7 @@ impl IpsecWorker {
         let dev = device.insert(dev);
         link.emit(WorkerEvent::Up(tunnel_config(
             spec,
+            cfg.ip_policy,
             &est,
             interface,
             *gateway.ip(),
@@ -533,11 +535,14 @@ impl IpsecWorker {
                 .map_or(DEFAULT_DPD, |s| Duration::from_secs(u64::from(s))),
             retries: 0,
             last_attempt: Instant::now(),
+            traffic: Traffic::default(),
         };
         let r = tokio::select! {
             r = tunnel.run(&mut carrier, &mut engine, dev.io.as_mut()) => r,
             () = link.stopped() => Ok(()),
         };
+        // Counts only: tells a gateway that never answers from packets refused here.
+        tracing::info!(traffic = ?tunnel.traffic, "tunnel ended");
         // Tell the gateway, so it frees the address at once. Best effort.
         if let Ok(d) = engine.delete() {
             carrier.send_ike(&d).await;
@@ -591,11 +596,14 @@ fn rekey_after(lifetime: u32) -> Duration {
 /// The settings the daemon applies.
 fn tunnel_config(
     spec: &IpsecSpec,
+    policy: IpPolicy,
     est: &ike::Established,
     interface: String,
     gateway_ip: Ipv4Addr,
 ) -> TunnelConfig {
-    let full = spec.is_full_tunnel();
+    // A profile with networks of its own (the daemon applies them) is split whatever its
+    // configuration names.
+    let full = policy == IpPolicy::FullIpv4 && spec.is_full_tunnel();
     let mut routes: Vec<IpNet> = Vec::new();
     if !full {
         let mut add = |addr: Ipv4Addr, prefix: u8| {
@@ -644,6 +652,17 @@ fn tunnel_config(
     }
 }
 
+/// Packets carried.
+#[derive(Debug, Default)]
+struct Traffic {
+    sent: u64,
+    received: u64,
+    /// ESP for no SA of ours, or that failed to decrypt.
+    undecryptable: u64,
+    /// Decrypted, but not IPv4 for this client's address.
+    refused: u64,
+}
+
 struct Tunnel {
     child: ChildSa,
     /// The SA replaced by the last rekey, for packets already on their way.
@@ -655,6 +674,7 @@ struct Tunnel {
     /// Unanswered retransmissions of the current request.
     retries: u32,
     last_attempt: Instant,
+    traffic: Traffic,
 }
 
 impl Tunnel {
@@ -709,7 +729,10 @@ impl Tunnel {
                 } else {
                     self.old_inbound.as_mut().filter(|o| Some(o.spi()) == spi)
                 };
-                let Some(sa) = sa else { return Ok(()) };
+                let Some(sa) = sa else {
+                    self.traffic.undecryptable += 1;
+                    return Ok(());
+                };
                 match sa.open(p) {
                     // Only IPv4 for this client's address goes to the device.
                     Ok((inner, esp::NEXT_IPV4))
@@ -717,12 +740,16 @@ impl Tunnel {
                             && inner[0] >> 4 == 4
                             && inner[16..20] == self.address.octets() =>
                     {
+                        self.traffic.received += 1;
                         if let Err(e) = dev.send(&inner).await {
                             tracing::debug!("the tunnel interface refused a packet: {e}");
                         }
                     }
-                    Ok(_) => {}
-                    Err(e) => tracing::trace!("ESP packet dropped: {e}"),
+                    Ok(_) => self.traffic.refused += 1,
+                    Err(e) => {
+                        self.traffic.undecryptable += 1;
+                        tracing::trace!("ESP packet dropped: {e}");
+                    }
                 }
             }
             Ok(Datagram::Keepalive) | Err(_) => {}
@@ -785,7 +812,10 @@ impl Tunnel {
                     let p = p.map_err(|_| fail(ErrorCode::NetworkConfigFailure, "the tunnel interface closed"))?;
                     if p.first().is_some_and(|b| b >> 4 == 4) {
                         match self.child.outbound.seal(&p, esp::NEXT_IPV4) {
-                            Ok(d) => carrier.send_raw(&d).await,
+                            Ok(d) => {
+                                self.traffic.sent += 1;
+                                carrier.send_raw(&d).await;
+                            }
                             Err(e) => tracing::debug!("packet not sent: {e}"),
                         }
                     }

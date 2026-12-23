@@ -42,6 +42,8 @@ pub struct Config {
     pub local_id: String,
     /// The identity the gateway must present, if pinned.
     pub peer_id: Option<String>,
+    /// Which of the gateway's tunnels to use, where several share its address.
+    pub network_id: Option<u8>,
     /// Authenticate the user with EAP.
     pub eap: bool,
     /// The gateway's address, for NAT detection.
@@ -469,6 +471,12 @@ impl Initiator {
             )
             .encode()?,
         );
+        if let Some(id) = self.cfg.network_id {
+            c.push(
+                pt::NOTIFY,
+                Notify::new(notify::NETWORK_ID, vec![id]).encode()?,
+            );
+        }
         self.dh = Some(dh);
         let msg = build_plain(self.header(Exchange::SaInit, 0, false), &c)?;
         self.init_req = msg.clone();

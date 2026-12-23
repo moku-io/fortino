@@ -74,3 +74,26 @@ public func checkPort(_ s: String) -> FieldCheck {
     }
     return .ok
 }
+
+/// Most networks a profile may name.
+public let maxProfileRoutes = 64
+
+/// The networks typed as `10.0.0.0/8, 172.16.0.0/12`, or what is wrong with them. The service
+/// checks them again.
+public func parseRoutes(_ s: String) -> Result<[String], ProtoError> {
+    let items = s.split(whereSeparator: { $0 == "," || $0 == ";" || $0.isWhitespace }).map(String.init)
+    if items.count > maxProfileRoutes { return .failure(ProtoError(code: "invalid_profile", message: "At most \(maxProfileRoutes) networks")) }
+    for item in items {
+        let parts = item.split(separator: "/", omittingEmptySubsequences: false)
+        let octets = parts[0].split(separator: ".", omittingEmptySubsequences: false)
+        let digits = { (t: Substring) in !t.isEmpty && t.count <= 3 && t.allSatisfy { ("0"..."9").contains($0) } }
+        let addressOk = octets.count == 4 && octets.allSatisfy {
+            digits($0) && Int($0)! <= 255 && ($0.count == 1 || $0.first != "0")
+        }
+        let prefixOk = parts.count == 1 || (parts.count == 2 && digits(parts[1]) && (1...32).contains(Int(parts[1])!))
+        if !addressOk || !prefixOk {
+            return .failure(ProtoError(code: "invalid_profile", message: "“\(item)” isn't a network like 10.0.0.0/8"))
+        }
+    }
+    return .success(items)
+}

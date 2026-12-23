@@ -14,7 +14,7 @@ use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand};
 use fortino_config::import::ImportError;
-use fortino_config::wireguard::{self, WgSecrets};
+use fortino_config::wireguard::{self, Ipv4Cidr, WgSecrets};
 use fortino_config::{
     CredentialMode, DnsMode, EmsServer, Host, IpPolicy, Profile, ProfileSpec, WireGuardSpec,
 };
@@ -239,6 +239,9 @@ struct AddArgs {
     /// Route all IPv4 traffic through the VPN (IPv6 is not tunneled).
     #[arg(long)]
     full_ipv4: bool,
+    /// Network to route through the VPN, in place of the gateway's list (repeat for more).
+    #[arg(long = "route", value_name = "CIDR", conflicts_with = "full_ipv4")]
+    routes: Vec<Ipv4Cidr>,
     /// Which DNS answers while connected.
     #[arg(long, value_enum)]
     dns: Option<DnsArg>,
@@ -324,6 +327,13 @@ struct EditArgs {
     /// Route only gateway-pushed networks through the VPN.
     #[arg(long)]
     split_ipv4: bool,
+    /// Network to route through the VPN, in place of the gateway's list (repeat for more).
+    /// Replaces the profile's networks.
+    #[arg(long = "route", value_name = "CIDR", conflicts_with_all = ["full_ipv4", "no_routes"])]
+    routes: Vec<Ipv4Cidr>,
+    /// Go back to the gateway's networks (an IPsec profile: its configuration's).
+    #[arg(long)]
+    no_routes: bool,
     /// Which DNS answers while connected.
     #[arg(long, value_enum)]
     dns: Option<DnsArg>,
@@ -723,6 +733,7 @@ async fn profile(c: &Client, cmd: ProfileCmd, json: bool) -> CmdResult {
             if a.full_ipv4 {
                 spec.ip_policy = IpPolicy::FullIpv4;
             }
+            spec.routes = a.routes;
             if let Some(d) = a.dns {
                 spec.dns_mode = d.into();
             }
@@ -737,7 +748,7 @@ async fn profile(c: &Client, cmd: ProfileCmd, json: bool) -> CmdResult {
             } else {
                 println!("Created profile {} ({})", p.spec.name, p.id);
                 println!("Sign-in: {}", p.spec.credential_mode.describe());
-                println!("Scope:   {}", p.spec.ip_policy.describe());
+                println!("Scope:   {}", render::scope(&p.spec));
                 println!("DNS:     {}", p.spec.dns_mode.describe());
                 if p.spec.save_password {
                     println!(
@@ -803,14 +814,16 @@ async fn profile(c: &Client, cmd: ProfileCmd, json: bool) -> CmdResult {
 
 fn apply_edit(p: &Profile, e: EditArgs) -> Result<ProfileSpec, Failure> {
     let mut s = p.spec.clone();
-    if s.wireguard.is_some() && (e.full_ipv4 || e.split_ipv4 || e.username.is_some()) {
+    let scope = e.full_ipv4 || e.split_ipv4;
+    let own_routes = e.no_routes || !e.routes.is_empty();
+    if s.wireguard.is_some() && (scope || own_routes || e.username.is_some()) {
         return Err(invalid(
             "a WireGuard profile's routing and keys come from its configuration: change the file and import it again with --replace",
         ));
     }
-    if s.ipsec.is_some() && (e.full_ipv4 || e.split_ipv4) {
+    if s.ipsec.is_some() && scope {
         return Err(invalid(
-            "an IPsec profile's routing comes from its FortiClient configuration: import it again with --replace",
+            "an IPsec profile's routing comes from its FortiClient configuration; to choose the networks yourself, use --route (--no-routes undoes it)",
         ));
     }
     if let Some(n) = e.rename {
@@ -852,8 +865,13 @@ fn apply_edit(p: &Profile, e: EditArgs) -> Result<ProfileSpec, Failure> {
     if e.full_ipv4 {
         s.ip_policy = IpPolicy::FullIpv4;
     }
-    if e.split_ipv4 {
+    if e.split_ipv4 || !e.routes.is_empty() {
         s.ip_policy = IpPolicy::SplitIpv4;
+    }
+    if e.full_ipv4 || e.no_routes {
+        s.routes.clear();
+    } else if !e.routes.is_empty() {
+        s.routes = e.routes;
     }
     if let Some(d) = e.dns {
         s.dns_mode = d.into();

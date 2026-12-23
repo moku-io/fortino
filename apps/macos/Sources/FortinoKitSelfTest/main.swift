@@ -177,6 +177,25 @@ if let d0 = try? JSONEncoder().encode(spec),
     check(false, "DNS mode encodes")
 }
 
+// Networks: left out when unset; the typed list parses, and mistakes are refused.
+var routedSpec = spec
+routedSpec.routes = ["10.0.0.0/8"]
+if let d0 = try? JSONEncoder().encode(spec), let d1 = try? JSONEncoder().encode(routedSpec),
+   let o0 = try? JSONSerialization.jsonObject(with: d0) as? [String: Any] {
+    check(o0["routes"] == nil, "unset networks omitted")
+    check((try? JSONDecoder().decode(ProfileSpec.self, from: d1)) == routedSpec, "networks round-trip")
+} else {
+    check(false, "networks encode")
+}
+if case let .success(n) = parseRoutes(" 10.0.0.0/8, 172.16.0.0/12  192.0.2.7") {
+    check(n == ["10.0.0.0/8", "172.16.0.0/12", "192.0.2.7"], "networks parse")
+} else {
+    check(false, "networks parse")
+}
+for bad in ["10.0.0/8", "10.0.0.0/33", "0.0.0.0/0", "10.0.0.256", "10.0.0.0/", "vpn.example.org", "fd00::/8"] {
+    if case .success = parseRoutes(bad) { check(false, "refuses \(bad)") }
+}
+
 // Save password: left out when off (older services reject unknown fields); on round-trips.
 var savingSpec = spec
 savingSpec.savePassword = true

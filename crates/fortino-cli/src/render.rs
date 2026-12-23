@@ -78,7 +78,7 @@ pub fn profile_details(p: &Profile) {
             s.username_hint.as_deref().unwrap_or("(ask)")
         );
     }
-    println!("Scope:       {}", s.ip_policy.describe());
+    println!("Scope:       {}", scope(s));
     println!("DNS:         {}", s.dns_mode.describe());
     println!("Trust:       {} (strict certificate checks)", s.trust_id);
 }
@@ -122,6 +122,18 @@ fn wireguard_details(s: &ProfileSpec, wg: &WireGuardSpec) {
         }
     );
     println!("DNS:         {}", s.dns_mode.describe());
+}
+
+/// What a profile sends to the VPN, naming its own networks when it has any.
+pub fn scope(s: &ProfileSpec) -> String {
+    if s.routes.is_empty() {
+        return match s.ip_policy {
+            fortino_config::IpPolicy::SplitIpv4 => "split IPv4 (gateway routes only)".to_owned(),
+            p => p.describe().to_owned(),
+        };
+    }
+    let nets: Vec<String> = s.routes.iter().map(ToString::to_string).collect();
+    format!("split IPv4 ({})", nets.join(", "))
 }
 
 fn ipsec_details(s: &ProfileSpec, x: &IpsecSpec) {
@@ -196,8 +208,9 @@ fn ipsec_details(s: &ProfileSpec, x: &IpsecSpec) {
     println!(
         "Scope:       {}",
         match s.ip_policy {
-            fortino_config::IpPolicy::SplitIpv4 => "split IPv4 (the networks above)",
-            fortino_config::IpPolicy::FullIpv4 => "full IPv4 (IPv6 blocked while connected)",
+            _ if !s.routes.is_empty() => scope(s),
+            fortino_config::IpPolicy::SplitIpv4 => "split IPv4 (the networks above)".into(),
+            fortino_config::IpPolicy::FullIpv4 => "full IPv4 (IPv6 blocked while connected)".into(),
         }
     );
     println!("DNS:         {}", s.dns_mode.describe());

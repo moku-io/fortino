@@ -6,6 +6,7 @@
 
 use std::net::{IpAddr, Ipv4Addr};
 
+use fortino_config::wireguard::Ipv4Cidr;
 use fortino_config::{DnsMode, IpPolicy};
 use fortino_core::worker::TunnelConfig;
 use fortino_platform::journal::Journaled;
@@ -65,6 +66,22 @@ fn valid_domain(d: &str) -> bool {
         .is_ok_and(|h| matches!(h, fortino_config::Host::Dns(_)))
 }
 
+/// The tunnel settings with the profile's own networks, if it names any, in place of the
+/// gateway's.
+pub fn for_routes(mut tc: TunnelConfig, routes: &[Ipv4Cidr]) -> TunnelConfig {
+    if !routes.is_empty() {
+        tracing::info!(count = routes.len(), "using the profile's networks");
+        tc.routes = routes
+            .iter()
+            .map(|r| IpNet {
+                addr: IpAddr::V4(r.addr),
+                prefix: r.prefix,
+            })
+            .collect();
+    }
+    tc
+}
+
 /// The tunnel settings to apply under a profile's DNS choice. With [`DnsMode::Local`] the
 /// gateway's resolvers and match domains are dropped, so the Mac's own DNS answers every name;
 /// routes are unchanged.
@@ -81,6 +98,9 @@ pub fn for_dns_mode(mut tc: TunnelConfig, mode: DnsMode) -> TunnelConfig {
     }
     tc
 }
+
+/// A gateway without split routes, on a profile that takes only the gateway's routes.
+const NO_ROUTES: &str = "the gateway names no routes; add the networks to reach to this profile, or set its routing to Full IPv4 and its DNS to this Mac's DNS";
 
 /// Validates tunnel settings and builds the ordered change list.
 pub fn plan(tc: &TunnelConfig, policy: IpPolicy) -> Result<Vec<NetChange>, NetError> {
@@ -146,7 +166,8 @@ pub fn plan(tc: &TunnelConfig, policy: IpPolicy) -> Result<Vec<NetChange>, NetEr
         }
     }
     if policy == IpPolicy::SplitIpv4 && tc.routes.is_empty() {
-        return Err(NetError::Unsupported("split tunnel without routes"));
+        // Never widened on its own: sending all traffic to the gateway is the user's choice.
+        return Err(NetError::Unsupported(NO_ROUTES));
     }
 
     let ifname = tc.interface.clone();
@@ -302,6 +323,28 @@ mod tests {
             split_dns: vec![],
             gateway_ip: Ipv4Addr::new(203, 0, 113, 10),
             block_ipv6: true,
+        }
+    }
+
+    #[test]
+    fn profile_networks_replace_the_gateways() {
+        let mut t = tc();
+        t.routes.clear();
+        assert!(matches!(
+            plan(&for_routes(t.clone(), &[]), IpPolicy::SplitIpv4),
+            Err(NetError::Unsupported(NO_ROUTES))
+        ));
+        let own: Ipv4Cidr = "172.16.0.0/12".parse().unwrap();
+        for t in [t, tc()] {
+            let p = plan(&for_routes(t, &[own]), IpPolicy::SplitIpv4).unwrap();
+            let dests: Vec<String> = p
+                .iter()
+                .filter_map(|c| match c {
+                    NetChange::AddRoute(r) => Some(r.dest.to_string()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(dests, ["172.16.0.0/12"]);
         }
     }
 

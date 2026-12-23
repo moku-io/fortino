@@ -33,7 +33,7 @@ public enum IpPolicy: String, Codable, CaseIterable, Identifiable {
     public var id: String { rawValue }
     public var label: String {
         switch self {
-        case .splitIpv4: return "Split IPv4 (gateway routes only)"
+        case .splitIpv4: return "Split IPv4 (some networks only)"
         case .fullIpv4: return "Full IPv4 (IPv6 not tunneled)"
         }
     }
@@ -102,6 +102,8 @@ public struct IpsecSpec: Codable, Equatable {
     public var samlPort: Int?
     public var localId: String?
     public var peerId: String?
+    /// Which of the gateway's tunnels to use, where several share its address.
+    public var networkId: Int?
     public var remoteNetworks: [String]
     public var dpdInterval: Int?
     public var ikeLifetime: Int
@@ -115,6 +117,9 @@ public struct ProfileSpec: Codable, Equatable {
     public var endpoint: Endpoint
     public var credentialMode: String
     public var ipPolicy: IpPolicy
+    /// Networks an SSL VPN or IPsec tunnel sends to the VPN in place of the gateway's; `nil` for
+    /// the gateway's own. Left out when empty, so an older service still accepts the profile.
+    public var routes: [String]?
     /// `nil` means `.gateway`. Left out when it is the default, so an older service that doesn't
     /// know the field still accepts the profile.
     public var dnsMode: DnsMode?
@@ -140,6 +145,7 @@ public struct ProfileSpec: Codable, Equatable {
         self.endpoint = endpoint
         self.credentialMode = "password"
         self.ipPolicy = .splitIpv4
+        self.routes = nil
         self.dnsMode = nil
         self.savePassword = nil
         self.trustId = "system"

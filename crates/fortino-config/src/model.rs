@@ -12,6 +12,8 @@ use std::str::FromStr;
 use serde::{Deserialize, Serialize};
 use unicode_normalization::UnicodeNormalization;
 
+/// Most networks a profile may name for a split tunnel.
+pub const MAX_PROFILE_ROUTES: usize = 64;
 /// Default SSL VPN port.
 pub const DEFAULT_VPN_PORT: u16 = 443;
 /// Default EMS port.
@@ -253,7 +255,7 @@ impl IpPolicy {
     /// Human-readable scope.
     pub fn describe(self) -> &'static str {
         match self {
-            IpPolicy::SplitIpv4 => "split IPv4 (gateway routes only)",
+            IpPolicy::SplitIpv4 => "split IPv4 (some networks only)",
             IpPolicy::FullIpv4 => "full IPv4 (IPv6 not tunneled)",
         }
     }
@@ -314,6 +316,12 @@ pub struct ProfileSpec {
     /// IPv4 routing policy.
     #[serde(default)]
     pub ip_policy: IpPolicy,
+    /// Networks a split tunnel sends to the VPN, in place of the gateway's own. For a gateway
+    /// that names none (it expects all traffic) but doesn't let internet traffic out. In an
+    /// IPsec profile they replace the configuration's networks. Not for WireGuard, whose
+    /// allowed IPs decide. Left out when empty, so an older service still accepts the profile.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub routes: Vec<crate::wireguard::Ipv4Cidr>,
     /// Which resolvers answer while connected.
     #[serde(default)]
     pub dns_mode: DnsMode,
@@ -416,6 +424,36 @@ fn validate_debug_overrides(m: &BTreeMap<String, String>) -> Result<(), FieldErr
     Ok(())
 }
 
+/// Validates the profile's own networks: split tunnels only, bounded, no default route.
+/// Returns them without repeats, in order.
+fn validate_routes(s: &ProfileSpec) -> Result<Vec<crate::wireguard::Ipv4Cidr>, FieldError> {
+    let err = |code| Err(FieldError::new("routes", code));
+    if s.routes.is_empty() {
+        return Ok(Vec::new());
+    }
+    if s.wireguard.is_some() {
+        return err("not_for_wireguard");
+    }
+    // An IPsec profile's scope follows its networks; the field only reports it.
+    if s.ipsec.is_none() && s.ip_policy != IpPolicy::SplitIpv4 {
+        return err("only_for_split_ipv4");
+    }
+    if s.routes.len() > MAX_PROFILE_ROUTES {
+        return err("too_many");
+    }
+    let mut out = Vec::with_capacity(s.routes.len());
+    for r in &s.routes {
+        if r.prefix == 0 || r.addr.is_unspecified() || r.addr.is_loopback() || r.addr.is_multicast()
+        {
+            return err("invalid_prefix");
+        }
+        if !out.contains(r) {
+            out.push(*r);
+        }
+    }
+    Ok(out)
+}
+
 /// An endpoint UID: 32 hex digits once surrounding spaces and dashes are removed.
 fn is_uid(v: &str) -> bool {
     let hex: Vec<u8> = v.trim().bytes().filter(|b| *b != b'-').collect();
@@ -472,6 +510,7 @@ impl ProfileSpec {
             },
             credential_mode: CredentialMode::Password,
             ip_policy: IpPolicy::SplitIpv4,
+            routes: Vec::new(),
             dns_mode: DnsMode::Gateway,
             save_password: false,
             trust_id: default_trust(),
@@ -483,6 +522,7 @@ impl ProfileSpec {
 
     /// Validates and normalizes every field. Returns the canonical spec.
     pub fn validate(self) -> Result<Self, FieldError> {
+        let routes = validate_routes(&self)?;
         let name = normalize_name(&self.name).map_err(|c| FieldError::new("name", c))?;
         let description = clean_text("description", self.description)?;
         let username_hint = clean_text("usernameHint", self.username_hint)?;
@@ -561,7 +601,11 @@ impl ProfileSpec {
                     "needed_for_single_sign_on",
                 ));
             }
-            ip_policy = ip.ip_policy();
+            ip_policy = if routes.is_empty() {
+                ip.ip_policy()
+            } else {
+                IpPolicy::SplitIpv4
+            };
             ipsec = Some(ip);
         }
         Ok(Self {
@@ -569,6 +613,7 @@ impl ProfileSpec {
             description,
             username_hint,
             ip_policy,
+            routes,
             wireguard,
             ipsec,
             ..self
@@ -593,6 +638,33 @@ pub struct Profile {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn own_routes_are_for_split_ssl_vpn_profiles() {
+        let mut s = ProfileSpec::new("A", "vpn.example.com".parse().unwrap());
+        assert!(serde_json::to_value(&s).unwrap().get("routes").is_none());
+        let nets = |v: &[&str]| v.iter().map(|n| n.parse().unwrap()).collect::<Vec<_>>();
+        s.routes = nets(&["10.1.2.3/8", "10.0.0.0/8", "192.0.2.7"]);
+        let ok = s.clone().validate().unwrap();
+        assert_eq!(ok.routes, nets(&["10.0.0.0/8", "192.0.2.7/32"]));
+        assert_eq!(
+            serde_json::to_value(&ok).unwrap()["routes"][0],
+            "10.0.0.0/8"
+        );
+
+        let code = |s: ProfileSpec| s.validate().unwrap_err().code;
+        let mut full = s.clone();
+        full.ip_policy = IpPolicy::FullIpv4;
+        assert_eq!(code(full), "only_for_split_ipv4");
+        for bad in ["0.0.0.0/0", "127.0.0.0/8", "224.0.0.0/4"] {
+            s.routes = nets(&[bad]);
+            assert_eq!(code(s.clone()), "invalid_prefix", "{bad}");
+        }
+        s.routes = (0..=MAX_PROFILE_ROUTES)
+            .map(|i| format!("10.0.{i}.0/24").parse().unwrap())
+            .collect();
+        assert_eq!(code(s), "too_many");
+    }
 
     #[test]
     fn credential_mode_defaults_to_password_and_saml_round_trips() {

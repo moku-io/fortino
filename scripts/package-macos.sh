@@ -127,7 +127,8 @@ for v in "/Volumes/$VOL"*; do [[ -d "$v" ]] && hdiutil detach -quiet "$v" -force
 MNT=$(hdiutil attach -nobrowse -noverify -noautoopen "$RW" | awk -F'\t' '/\/Volumes\// {print $NF}')
 # Window 640 x 400 (plus the title bar), no toolbar or sidebar, 128 px icons, centres as drawn
 # in make-art.swift. Finder asks once for permission to be controlled by the terminal.
-if ! osascript <<EOT
+layout() {
+    osascript <<EOT
 tell application "Finder"
     tell disk "$(basename "$MNT")"
         open
@@ -148,7 +149,21 @@ tell application "Finder"
     end tell
 end tell
 EOT
-then
+}
+# Finder can refuse for a moment when a disk of the same name was just ejected, so try again.
+# The layout is in place once Finder has written its .DS_Store.
+styled=
+for attempt in 1 2 3 4; do
+    if layout; then
+        for _ in 1 2 3 4 5; do
+            [[ -s "$MNT/.DS_Store" ]] && { styled=1; break 2; }
+            sleep 1
+        done
+    fi
+    echo "Finder did not apply the layout (attempt $attempt of 4)" >&2
+    sleep 3
+done
+if [[ -z "$styled" ]]; then
     echo "warning: Finder layout not applied (allow the terminal to control Finder in Privacy & Security > Automation)" >&2
 fi
 chflags hidden "$MNT/.background" 2>/dev/null || true

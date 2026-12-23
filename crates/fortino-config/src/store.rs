@@ -350,6 +350,13 @@ fn keep_local_settings(existing: &ProfileSpec, spec: &mut ProfileSpec) {
     if spec.ip_policy == defaults.ip_policy {
         spec.ip_policy = existing.ip_policy;
     }
+    if spec.routes.is_empty()
+        && !existing.routes.is_empty()
+        && existing.ipsec.is_some() == spec.ipsec.is_some()
+    {
+        spec.routes = existing.routes.clone();
+        spec.ip_policy = existing.ip_policy;
+    }
     if spec.dns_mode == defaults.dns_mode {
         spec.dns_mode = existing.dns_mode;
     }
@@ -644,5 +651,18 @@ mod tests {
         assert_eq!(b.ip_policy, crate::IpPolicy::FullIpv4);
         assert_eq!(b.dns_mode, crate::DnsMode::Local);
         assert!(!b.save_password, "a saved password stays with its gateway");
+
+        // The profile's own networks stay too.
+        let a = s.get(501, &a.id).unwrap();
+        let mut sp = a.spec.clone();
+        sp.ip_policy = crate::IpPolicy::SplitIpv4;
+        sp.routes = vec!["10.0.0.0/8".parse().unwrap()];
+        s.update(501, &a.id, a.revision, sp).unwrap();
+        let rev = s.store_revision(501).unwrap();
+        let r = s
+            .import(501, rev, vec![spec("A", "b.example")], &["A".into()])
+            .unwrap();
+        assert_eq!(r[0].action, ImportAction::Unchanged);
+        assert_eq!(s.get(501, &a.id).unwrap().spec.routes.len(), 1);
     }
 }

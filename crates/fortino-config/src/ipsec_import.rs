@@ -190,6 +190,15 @@ fn parse_connection(ordinal: usize, c: &Node, disabled: bool) -> Result<PreviewE
                 .to_owned(),
         );
     }
+    // UNVERIFIED: 0 means none; the gateway's identifiers start at 0 but exports write 0 for a
+    // connection without one.
+    let network_id = match text(ike, &["networkid"]) {
+        None | Some("0") => None,
+        Some(n) => Some(
+            n.parse::<u8>()
+                .map_err(|_| ("networkid", "invalid_network_id"))?,
+        ),
+    };
     if flag(ike, &["mode_config"]) == Some(false)
         || flag(ipsec, &["use_vip"]) == Some(false)
         || text(ipsec, &["virtualip", "type"])
@@ -316,6 +325,7 @@ fn parse_connection(ordinal: usize, c: &Node, disabled: bool) -> Result<PreviewE
         saml_port,
         local_id: text(ike, &["localid"]).map(str::to_owned),
         peer_id: text(ike, &["peerid"]).map(str::to_owned),
+        network_id,
         remote_networks,
         dpd_interval,
         ike_lifetime,
@@ -426,13 +436,32 @@ mod tests {
 
     #[test]
     fn single_sign_on_connection() {
-        let extra = "<sso_enabled>1</sso_enabled><ike_saml_port>10428</ike_saml_port>\
+        let extra = "<networkid>7</networkid>\
+                     <sso_enabled>1</sso_enabled><ike_saml_port>10428</ike_saml_port>\
                      <use_external_browser>0</use_external_browser>";
         let p = parse(conn("2", extra, ALL).as_bytes()).unwrap();
         let e = &p.entries[0];
         assert!(e.is_eligible(), "{e:?}");
         assert_eq!(e.spec.credential_mode, CredentialMode::Saml);
-        assert_eq!(e.spec.ipsec.as_ref().unwrap().saml_port, Some(10428));
+        let ip = e.spec.ipsec.as_ref().unwrap();
+        assert_eq!((ip.saml_port, ip.network_id), (Some(10428), Some(7)));
+
+        // The user's own networks narrow a full tunnel, and leave it full once removed. They
+        // outlive importing the file again.
+        let full = e.spec.clone();
+        assert_eq!(full.ip_policy, IpPolicy::FullIpv4);
+        let mut own = full.clone();
+        own.routes = vec!["10.0.0.0/8".parse().unwrap()];
+        let own = own.validate().unwrap();
+        assert_eq!(own.ip_policy, IpPolicy::SplitIpv4);
+        let mut store = crate::store::ProfileStore::in_memory().unwrap();
+        let p = store.create(501, own.clone()).unwrap();
+        let rev = store.store_revision(501).unwrap();
+        store.import(501, rev, vec![full.clone()], &[]).unwrap();
+        assert_eq!(store.get(501, &p.id).unwrap().spec, own);
+        let mut back = own;
+        back.routes.clear();
+        assert_eq!(back.validate().unwrap().ip_policy, IpPolicy::FullIpv4);
         assert!(e.warnings.iter().any(|w| w.contains("default browser")));
         let p = parse(conn("2", "<sso_enabled>1</sso_enabled>", ALL).as_bytes()).unwrap();
         let s = &p.entries[0].spec;

@@ -112,6 +112,7 @@ fn spec(eap: bool) -> IpsecSpec {
         saml_port: None,
         local_id: None,
         peer_id: None,
+        network_id: None,
         remote_networks: vec!["10.20.0.0/16".parse().unwrap()],
         dpd_interval: Some(5),
         ike_lifetime: 86_400,

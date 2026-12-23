@@ -208,6 +208,10 @@ pub struct IpsecSpec {
     /// Identity the gateway must present, if checked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peer_id: Option<String>,
+    /// Which of the gateway's tunnels to use, where several share its address. The gateway
+    /// ignores a client that names none or another one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_id: Option<u8>,
     /// Networks routed into the tunnel; `0.0.0.0/0` for all IPv4 traffic. Networks the
     /// gateway assigns are added when it connects.
     pub remote_networks: Vec<Ipv4Cidr>,
@@ -322,6 +326,7 @@ mod tests {
             saml_port: None,
             local_id: None,
             peer_id: Some(" ".into()),
+            network_id: None,
             remote_networks: vec!["0.0.0.0/0".parse().unwrap()],
             dpd_interval: Some(0),
             ike_lifetime: 86400,

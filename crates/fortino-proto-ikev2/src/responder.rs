@@ -599,8 +599,22 @@ mod tests {
             pfs_groups: vec![14],
             local_id: "alice".into(),
             peer_id: None,
+            network_id: None,
             eap,
             gateway: "192.0.2.1:500".parse().unwrap(),
+        }
+    }
+
+    #[test]
+    fn network_id_goes_in_the_first_message() {
+        // Protocol 0, no SPI, type 61520, one byte.
+        let notify = [0, 0, 0xF0, 0x50, 7];
+        for id in [None, Some(7)] {
+            let mut cfg = config(true);
+            cfg.network_id = id;
+            let mut c = Initiator::new(cfg, b"key", "alice").unwrap();
+            let m = c.sa_init().unwrap();
+            assert_eq!(m.ends_with(&notify), id.is_some());
         }
     }
 
