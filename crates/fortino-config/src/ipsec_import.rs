@@ -9,8 +9,10 @@
 use crate::import::{
     EntryErr, ImportError, MAX_CONNECTIONS, Node, Preview, PreviewEntry, Rejected, bool01,
 };
-use crate::ipsec::{DEFAULT_IKE_PORT, DhGroup, EspProposal, IkeProposal, IpsecSpec};
-use crate::model::{DnsMode, Host, ProfileSpec, normalize_name};
+use crate::ipsec::{
+    DEFAULT_IKE_PORT, DEFAULT_SAML_PORT, DhGroup, EspProposal, IkeProposal, IpsecSpec,
+};
+use crate::model::{CredentialMode, DnsMode, Host, ProfileSpec, normalize_name};
 use crate::wireguard::Ipv4Cidr;
 
 /// Reads one `vpn/ipsecvpn` section into `p`.
@@ -167,11 +169,24 @@ fn parse_connection(ordinal: usize, c: &Node, disabled: bool) -> Result<PreviewE
     if text(ike, &["xauth", "username"]).is_some() || text(ike, &["xauth", "password"]).is_some() {
         omitted.push("stored account and password (fresh credentials needed)".to_owned());
     }
-    // UNVERIFIED: whether this flag alone means SAML sign-in for an IPsec connection. Exports
-    // with username and password sign-in have been seen with it set.
-    if flag(ike, &["sso_enabled"]) == Some(true) {
+    // Single sign-on: the user signs in on the gateway's web page, which hands out the EAP
+    // credentials.
+    let saml = flag(ike, &["sso_enabled"]) == Some(true);
+    let saml_port = match (saml, text(ike, &["ike_saml_port"])) {
+        (false, _) => None,
+        (true, None) => Some(DEFAULT_SAML_PORT),
+        (true, Some(p)) => Some(
+            p.parse::<u16>()
+                .ok()
+                .filter(|p| *p != 0)
+                .ok_or(("ike_saml_port", "invalid_port"))?,
+        ),
+    };
+    let eap = eap || saml;
+    if saml && flag(ike, &["use_external_browser"]) == Some(false) {
         warnings.push(
-            "the source may sign in through a web page (SAML); this client signs in with a username and password"
+            "set to sign in with FortiClient's built-in browser; Fortino signs in with your \
+             default browser"
                 .to_owned(),
         );
     }
@@ -298,6 +313,7 @@ fn parse_connection(ordinal: usize, c: &Node, disabled: bool) -> Result<PreviewE
         },
         pfs_groups,
         eap,
+        saml_port,
         local_id: text(ike, &["localid"]).map(str::to_owned),
         peer_id: text(ike, &["peerid"]).map(str::to_owned),
         remote_networks,
@@ -307,6 +323,9 @@ fn parse_connection(ordinal: usize, c: &Node, disabled: bool) -> Result<PreviewE
     };
     let mut spec = ProfileSpec::new(name, host);
     spec.endpoint.port = port;
+    if saml {
+        spec.credential_mode = CredentialMode::Saml;
+    }
     spec.description = text(ike, &["description"])
         .filter(|d| !d.chars().any(char::is_control))
         .map(str::to_owned);
@@ -343,7 +362,7 @@ fn parse_connection(ordinal: usize, c: &Node, disabled: bool) -> Result<PreviewE
 mod tests {
     use crate::import::parse;
     use crate::ipsec::{Cipher, DhGroup, Prf};
-    use crate::model::{DnsMode, IpPolicy};
+    use crate::model::{CredentialMode, DnsMode, IpPolicy};
 
     /// The shape of a current FortiClient export, with synthetic values.
     fn conn(version: &str, extra_ike: &str, networks: &str) -> String {
@@ -403,6 +422,27 @@ mod tests {
         assert!(e.omitted.iter().any(|o| o.starts_with("preshared key")));
         assert!(e.omitted.iter().any(|o| o.starts_with("IPv6")));
         assert!(e.omitted.iter().any(|o| o.starts_with("algorithms")));
+    }
+
+    #[test]
+    fn single_sign_on_connection() {
+        let extra = "<sso_enabled>1</sso_enabled><ike_saml_port>10428</ike_saml_port>\
+                     <use_external_browser>0</use_external_browser>";
+        let p = parse(conn("2", extra, ALL).as_bytes()).unwrap();
+        let e = &p.entries[0];
+        assert!(e.is_eligible(), "{e:?}");
+        assert_eq!(e.spec.credential_mode, CredentialMode::Saml);
+        assert_eq!(e.spec.ipsec.as_ref().unwrap().saml_port, Some(10428));
+        assert!(e.warnings.iter().any(|w| w.contains("default browser")));
+        let p = parse(conn("2", "<sso_enabled>1</sso_enabled>", ALL).as_bytes()).unwrap();
+        let s = &p.entries[0].spec;
+        assert_eq!(s.ipsec.as_ref().unwrap().saml_port, Some(1001));
+        // Without a port there is no page to sign in on.
+        let mut s = s.clone();
+        s.ipsec.as_mut().unwrap().saml_port = None;
+        assert!(s.validate().is_err());
+        let p = parse(conn("2", "<sso_enabled>0</sso_enabled>", ALL).as_bytes()).unwrap();
+        assert_eq!(p.entries[0].spec.credential_mode, CredentialMode::Password);
     }
 
     #[test]

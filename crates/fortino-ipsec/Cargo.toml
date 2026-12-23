@@ -13,6 +13,7 @@ fortino-config.workspace = true
 fortino-core.workspace = true
 fortino-platform.workspace = true
 fortino-proto-ikev2.workspace = true
+fortino-proto-sslvpn.workspace = true
 fortino-secret.workspace = true
 rand.workspace = true
 tokio = { workspace = true, features = ["net", "time", "sync", "rt", "macros"] }

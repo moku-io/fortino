@@ -139,7 +139,7 @@ extension AppModel {
             }
             pendingPasswordSave = PendingPasswordSave(attempt: attempt, profileId: p.id, username: u,
                                                       password: value)
-        case .otp:
+        case .otp, .saml:
             break
         case .presharedKey:
             guard savePassword, let p = profiles.first(where: { $0.id == st.profileId }) else {

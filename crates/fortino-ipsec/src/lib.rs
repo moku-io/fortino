@@ -11,11 +11,12 @@
 
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use fortino_config::ipsec::{Cipher, Prf as CfgPrf};
-use fortino_config::{Host, IpsecSpec};
+use fortino_config::{CredentialMode, Host, IpsecSpec};
 use fortino_core::ErrorCode;
 use fortino_core::proto::ChallengeKind;
 use fortino_core::worker::{
@@ -28,9 +29,11 @@ use fortino_proto_ikev2::crypto::{Aead, Prf};
 use fortino_proto_ikev2::esp::{self, Datagram, Inbound};
 use fortino_proto_ikev2::ike::{self, AuthStep, ChildSa, Event, IkeError, InitStep, Initiator};
 use fortino_proto_ikev2::payload::range_to_prefixes;
+use fortino_proto_sslvpn::saml;
 use fortino_secret::Secret;
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
+use zeroize::Zeroizing;
 
 /// Tunnel MTU: a 1500-byte path less IPv4, UDP and ESP with AES-GCM (at most 73 bytes), rounded
 /// down.
@@ -50,6 +53,21 @@ const DPD_RETRIES: u32 = 3;
 /// Largest datagram.
 const BUF: usize = 65_535 + 128;
 
+/// What starting a single sign-on returns: the ticket of the sign-in page.
+pub type SsoFuture<'a> = Pin<Box<dyn Future<Output = Result<String, Termination>> + Send + 'a>>;
+
+/// The gateway's single sign-on service (HTTPS). Implemented where the TLS transport is.
+pub trait SsoGateway: std::fmt::Debug + Send + Sync {
+    /// Announces a sign-in as `uid` whose browser ends at `127.0.0.1:callback_port`.
+    fn start<'a>(
+        &'a self,
+        host: &'a Host,
+        port: u16,
+        uid: &'a str,
+        callback_port: u16,
+    ) -> SsoFuture<'a>;
+}
+
 /// The IPsec worker.
 #[derive(Debug, Clone)]
 pub struct IpsecWorker {
@@ -57,6 +75,8 @@ pub struct IpsecWorker {
     pub devices: Arc<dyn DeviceFactory>,
     /// Retransmission delays during the handshake, in seconds.
     pub retransmits: Vec<u64>,
+    /// Single sign-on, for profiles that use it.
+    pub sso: Option<Arc<dyn SsoGateway>>,
 }
 
 impl IpsecWorker {
@@ -65,6 +85,7 @@ impl IpsecWorker {
         Self {
             devices,
             retransmits: RETRANSMITS.to_vec(),
+            sso: None,
         }
     }
 }
@@ -121,9 +142,7 @@ fn ike_failure(e: &IkeError) -> Termination {
             AuthDenied,
             "the gateway refused the authentication: check the preshared key and the local identity",
         ),
-        IkeError::Credentials(_) => {
-            fail(AuthDenied, "the gateway refused the user name or password")
-        }
+        IkeError::Credentials(_) => fail(AuthDenied, "the gateway refused the user's sign-in"),
         IkeError::PeerIdentity => fail(
             TrustFailure,
             "the gateway presented another identity than the profile's",
@@ -184,11 +203,25 @@ impl Link {
         kind: ChallengeKind,
         prompt: &str,
     ) -> Result<Secret, Termination> {
+        self.ask_with(id, kind, prompt, None).await
+    }
+
+    /// [`Link::ask`], with the callback port and ticket of a single sign-on.
+    async fn ask_with(
+        &mut self,
+        id: &str,
+        kind: ChallengeKind,
+        prompt: &str,
+        saml: Option<(u16, String)>,
+    ) -> Result<Secret, Termination> {
+        let (callback_port, ticket) = saml.map_or((None, None), |(p, t)| (Some(p), Some(t)));
         self.emit(WorkerEvent::Challenge {
             id: id.into(),
             kind,
             prompt: prompt.into(),
             push: false,
+            callback_port,
+            ticket,
         })
         .await;
         loop {
@@ -384,8 +417,9 @@ impl IpsecWorker {
             .await;
         // The user name is EAP's identity, and this client's IKE identity when the profile sets
         // none. UNVERIFIED: that the gateway accepts the user name as the IKE identity.
-        let needs_user = spec.eap || spec.local_id.is_none();
-        let user = match (&cfg.username, needs_user) {
+        let sso = cfg.credential_mode == CredentialMode::Saml;
+        let needs_user = !sso && (spec.eap || spec.local_id.is_none());
+        let mut user = match (&cfg.username, needs_user) {
             (Some(u), _) => u.clone(),
             (None, true) => {
                 let u = link.ask("c0", ChallengeKind::Username, "Username").await?;
@@ -402,6 +436,15 @@ impl IpsecWorker {
         if psk.is_empty() {
             return Err(fail(ErrorCode::AuthDenied, "preshared key required"));
         }
+        // A single sign-on comes before IKE: the gateway drops a half-open IKE SA long before a
+        // person finishes signing in. Its identifier and token are then the EAP credentials.
+        let token = if sso {
+            let (uid, token) = self.single_sign_on(cfg, spec, link).await?;
+            user = uid;
+            Some(token)
+        } else {
+            None
+        };
         let local_id = spec.local_id.clone().unwrap_or_else(|| user.clone());
         let mut engine = Initiator::new(
             engine_config(spec, local_id, gateway),
@@ -445,8 +488,14 @@ impl IpsecWorker {
             match step {
                 AuthStep::Send(m) => msg = m,
                 AuthStep::NeedPassword => {
-                    let pw = link.ask("c2", ChallengeKind::Password, "Password").await?;
-                    msg = engine.password(pw.expose()).map_err(|e| ike_failure(&e))?;
+                    msg = match &token {
+                        Some(t) => engine.password(t),
+                        None => {
+                            let pw = link.ask("c2", ChallengeKind::Password, "Password").await?;
+                            engine.password(pw.expose())
+                        }
+                    }
+                    .map_err(|e| ike_failure(&e))?;
                 }
                 AuthStep::Established(e) => break *e,
             }
@@ -494,6 +543,43 @@ impl IpsecWorker {
             carrier.send_ike(&d).await;
         }
         r
+    }
+}
+
+impl IpsecWorker {
+    /// Signs the user in in the browser. Returns the EAP identity and password.
+    async fn single_sign_on(
+        &self,
+        cfg: &WorkerConfig,
+        spec: &IpsecSpec,
+        link: &mut Link,
+    ) -> Result<(String, Zeroizing<String>), Termination> {
+        let (Some(gw), Some(port)) = (&self.sso, spec.saml_port) else {
+            return Err(fail(
+                ErrorCode::UnsupportedPolicy,
+                "the profile names no single sign-on port",
+            ));
+        };
+        // Names this sign-in to the gateway, in the form it expects: 32 hexadecimal digits.
+        let uid: String = rand::random::<[u8; 16]>()
+            .iter()
+            .map(|b| format!("{b:02X}"))
+            .collect();
+        let callback = saml::DEFAULT_CALLBACK_PORT;
+        let ticket = link
+            .guard(gw.start(&cfg.endpoint.host, port, &uid, callback))
+            .await?;
+        let answer = link
+            .ask_with(
+                "c3",
+                ChallengeKind::Saml,
+                "Single sign-on",
+                Some((callback, ticket)),
+            )
+            .await?;
+        let token = saml::ike_token(answer.expose())
+            .ok_or_else(|| fail(ErrorCode::AuthDenied, "single sign-on returned no token"))?;
+        Ok((uid, token))
     }
 }
 

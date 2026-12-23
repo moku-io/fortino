@@ -7,6 +7,7 @@ mod credstore;
 mod prompt;
 mod render;
 mod saved;
+mod sso;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -14,7 +15,9 @@ use std::process::ExitCode;
 use clap::{Args, Parser, Subcommand};
 use fortino_config::import::ImportError;
 use fortino_config::wireguard::{self, WgSecrets};
-use fortino_config::{DnsMode, EmsServer, Host, IpPolicy, Profile, ProfileSpec, WireGuardSpec};
+use fortino_config::{
+    CredentialMode, DnsMode, EmsServer, Host, IpPolicy, Profile, ProfileSpec, WireGuardSpec,
+};
 use fortino_core::client::{Client, DEFAULT_SOCKET};
 use fortino_core::proto::{
     ChallengeKind, ConnectParams, Empty, Event, ProfileImportParams, State, Status,
@@ -243,6 +246,27 @@ struct AddArgs {
     /// (needs --username).
     #[arg(long, requires = "username")]
     save_password: bool,
+    /// How to sign in (default: password).
+    #[arg(long, value_enum)]
+    auth: Option<AuthArg>,
+}
+
+/// `--auth`: how the user signs in.
+#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+enum AuthArg {
+    /// Username and password, plus a one-time code if the gateway asks for one.
+    Password,
+    /// Single sign-on (SAML) in the browser.
+    Saml,
+}
+
+impl From<AuthArg> for CredentialMode {
+    fn from(a: AuthArg) -> Self {
+        match a {
+            AuthArg::Password => CredentialMode::Password,
+            AuthArg::Saml => CredentialMode::Saml,
+        }
+    }
 }
 
 /// `--dns`: which resolvers answer while connected.
@@ -310,6 +334,9 @@ struct EditArgs {
     /// Stop saving the password and remove the saved one.
     #[arg(long)]
     no_save_password: bool,
+    /// How to sign in.
+    #[arg(long, value_enum)]
+    auth: Option<AuthArg>,
 }
 
 #[derive(Debug, Args)]
@@ -353,6 +380,9 @@ struct ConnectArgs {
     /// Read the one-time code from this inherited file descriptor (one line).
     #[arg(long, value_name = "N")]
     otp_fd: Option<u32>,
+    /// Single sign-on: print the sign-in address instead of opening the browser.
+    #[arg(long)]
+    no_browser: bool,
 }
 
 /// A command failure with its exit status.
@@ -696,6 +726,9 @@ async fn profile(c: &Client, cmd: ProfileCmd, json: bool) -> CmdResult {
             if let Some(d) = a.dns {
                 spec.dns_mode = d.into();
             }
+            if let Some(m) = a.auth {
+                spec.credential_mode = m.into();
+            }
             spec.save_password = a.save_password;
             require_username_for_saved_password(&spec)?;
             let p = c.profile_create(spec).await?;
@@ -703,8 +736,9 @@ async fn profile(c: &Client, cmd: ProfileCmd, json: bool) -> CmdResult {
                 print_json(&p);
             } else {
                 println!("Created profile {} ({})", p.spec.name, p.id);
-                println!("Scope: {}", p.spec.ip_policy.describe());
-                println!("DNS:   {}", p.spec.dns_mode.describe());
+                println!("Sign-in: {}", p.spec.credential_mode.describe());
+                println!("Scope:   {}", p.spec.ip_policy.describe());
+                println!("DNS:     {}", p.spec.dns_mode.describe());
                 if p.spec.save_password {
                     println!(
                         "The password is saved in {} after the first connection.",
@@ -829,6 +863,9 @@ fn apply_edit(p: &Profile, e: EditArgs) -> Result<ProfileSpec, Failure> {
     }
     if e.no_save_password {
         s.save_password = false;
+    }
+    if let Some(m) = e.auth {
+        s.credential_mode = m.into();
     }
     Ok(s)
 }
@@ -1238,7 +1275,7 @@ async fn connect(c: &mut Client, a: ConnectArgs, json: bool) -> CmdResult {
     let attempt = r.attempt_id.clone();
     let mut answered: Option<String> = None;
     let mut ctrl_c = std::pin::pin!(tokio::signal::ctrl_c());
-    // A status that arrived while a terminal prompt was open, handled next.
+    // A status that arrived while a prompt or a single sign-on was open, handled next.
     let mut next: Option<Status> = None;
 
     loop {
@@ -1317,6 +1354,7 @@ async fn connect(c: &mut Client, a: ConnectArgs, json: bool) -> CmdResult {
             ChallengeKind::PresharedKey => psk_keeper
                 .saved_answer(store, &mut note)
                 .map(|s| Ok(s.expose().to_owned())),
+            ChallengeKind::Saml => None,
         };
         let (value, typed) = match value {
             Some(Ok(v)) => (v, false),
@@ -1325,6 +1363,23 @@ async fn connect(c: &mut Client, a: ConnectArgs, json: bool) -> CmdResult {
             Some(Err(e)) => {
                 give_up(c, &mut rx, &attempt).await;
                 return Err(e);
+            }
+            None if ch.kind == ChallengeKind::Saml => {
+                match sso::sign_in(c, &mut rx, &ch, !a.no_browser, &mut ctrl_c).await? {
+                    sso::Outcome::Answer(mut q) => (std::mem::take(&mut *q), false),
+                    sso::Outcome::Status(st) => {
+                        next = Some(*st);
+                        continue;
+                    }
+                    sso::Outcome::Cancelled => return cancel(c, &mut rx, &attempt).await,
+                    sso::Outcome::NoInteraction(why) => {
+                        give_up(c, &mut rx, &attempt).await;
+                        return Err(Failure(ProtoError::new(
+                            ErrorCode::InteractionRequired,
+                            why,
+                        )));
+                    }
+                }
             }
             None => {
                 // Prompt on the terminal while following the attempt: the desktop app shows the
@@ -1380,7 +1435,7 @@ async fn connect(c: &mut Client, a: ConnectArgs, json: bool) -> CmdResult {
                         ChallengeKind::Username => username = Some(v),
                         ChallengeKind::Password => keeper.typed(username.as_deref(), &v),
                         ChallengeKind::PresharedKey => psk_keeper.typed(&v),
-                        ChallengeKind::Otp => {}
+                        ChallengeKind::Otp | ChallengeKind::Saml => {}
                     }
                 }
             }
@@ -1453,6 +1508,7 @@ fn kind_name(k: ChallengeKind) -> &'static str {
         ChallengeKind::Password => "password",
         ChallengeKind::Otp => "one-time code",
         ChallengeKind::PresharedKey => "preshared key",
+        ChallengeKind::Saml => "single sign-on",
     }
 }
 

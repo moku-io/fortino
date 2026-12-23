@@ -273,11 +273,12 @@ impl PskKeeper {
         }
     }
 
-    /// A prompt appeared. One after the key means the gateway proved it.
+    /// A prompt appeared. One after the key means the gateway proved it, except a single
+    /// sign-on, which comes before IKE.
     pub fn saw_challenge(&mut self, kind: ChallengeKind) {
         if kind == ChallengeKind::PresharedKey {
             self.asked = true;
-        } else if self.asked {
+        } else if self.asked && kind != ChallengeKind::Saml {
             self.accepted = true;
         }
     }

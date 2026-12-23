@@ -7,6 +7,7 @@
 //! It implements [`WorkerFactory`], so it runs in-process in tests and behind the private worker
 //! channel in production (`fortino-sslvpn-worker`).
 
+pub mod ike_sso;
 mod session;
 pub mod transport;
 mod tunnel;

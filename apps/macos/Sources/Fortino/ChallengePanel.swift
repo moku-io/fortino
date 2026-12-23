@@ -1,4 +1,5 @@
-// Sign-in panel shown whenever the daemon has an outstanding challenge for this user.
+// Sign-in panel shown whenever the daemon has an outstanding challenge for this user. Single
+// sign-on has its own panel (SamlSignIn.swift).
 
 import AppKit
 import FortinoKit
@@ -13,7 +14,7 @@ final class ChallengePanelController {
     private var presentedId: String?
 
     func update(status: Status) {
-        guard let ch = status.challenge else {
+        guard let ch = status.challenge, ch.kind != .saml else {
             close()
             return
         }
@@ -100,6 +101,7 @@ struct ChallengeView: View {
         case .password: return "Password"
         case .otp: return "One-time code"
         case .presharedKey: return "Preshared key"
+        case .saml: return "Single sign-on"
         }
     }
 

@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use fortino_config::ipsec::{Cipher, DhGroup, EspProposal, IkeProposal, IpsecSpec, Prf};
-use fortino_config::{Endpoint, IpPolicy};
+use fortino_config::{CredentialMode, Endpoint, IpPolicy};
 use fortino_core::ErrorCode;
 use fortino_core::proto::ChallengeKind;
 use fortino_core::worker::{
@@ -33,6 +33,13 @@ struct Gateway {
 }
 
 async fn gateway(eap: bool) -> Gateway {
+    gateway_for(eap.then(|| ("alice".into(), "correct horse".into()))).await
+}
+
+/// The token the mock's single sign-on ends with.
+const TOKEN: &str = "0F1E2D3C";
+
+async fn gateway_for(eap_user: Option<(String, String)>) -> Gateway {
     let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let port = udp.local_addr().unwrap().port();
     let (tx, received) = mpsc::channel(16);
@@ -40,7 +47,7 @@ async fn gateway(eap: bool) -> Gateway {
     let mut gw = Responder::new(Settings {
         psk: PSK.as_bytes().to_vec(),
         id: "vpn.example.com".into(),
-        eap_user: eap.then(|| ("alice".into(), "correct horse".into())),
+        eap_user,
         group: None,
         config: cp::Reply {
             address: Some(Ipv4Addr::new(10, 212, 134, 200)),
@@ -102,6 +109,7 @@ fn spec(eap: bool) -> IpsecSpec {
         }],
         pfs_groups: vec![DhGroup::Modp2048],
         eap,
+        saml_port: None,
         local_id: None,
         peer_id: None,
         remote_networks: vec!["10.20.0.0/16".parse().unwrap()],
@@ -114,7 +122,11 @@ fn spec(eap: bool) -> IpsecSpec {
 fn start(devices: &MemoryDevices, port: u16, spec: IpsecSpec) -> WorkerHandle {
     let mut w = IpsecWorker::new(Arc::new(devices.clone()));
     w.retransmits = vec![1, 1];
-    w.spawn(WorkerConfig {
+    w.spawn(config(port, spec))
+}
+
+fn config(port: u16, spec: IpsecSpec) -> WorkerConfig {
+    WorkerConfig {
         attempt_id: "a-1".into(),
         endpoint: Endpoint {
             host: "127.0.0.1".parse().unwrap(),
@@ -130,7 +142,8 @@ fn start(devices: &MemoryDevices, port: u16, spec: IpsecSpec) -> WorkerHandle {
         debug_ems_sysinfo: Default::default(),
         wireguard: None,
         ipsec: Some(spec),
-    })
+        credential_mode: CredentialMode::Password,
+    }
 }
 
 async fn next(h: &mut WorkerHandle) -> WorkerEvent {
@@ -146,15 +159,28 @@ async fn answer(
     psk: &str,
     password: &str,
 ) -> (WorkerEvent, Vec<ChallengeKind>) {
+    answer_with(h, psk, password, "").await
+}
+
+async fn answer_with(
+    h: &mut WorkerHandle,
+    psk: &str,
+    password: &str,
+    callback: &str,
+) -> (WorkerEvent, Vec<ChallengeKind>) {
     let mut asked = Vec::new();
     loop {
         match next(h).await {
             WorkerEvent::Stage(_) => {}
-            WorkerEvent::Challenge { id, kind, .. } => {
+            WorkerEvent::Challenge {
+                id, kind, ticket, ..
+            } => {
+                assert_eq!(ticket.is_some(), kind == ChallengeKind::Saml);
                 asked.push(kind);
                 let v = match kind {
                     ChallengeKind::PresharedKey => psk,
                     ChallengeKind::Password => password,
+                    ChallengeKind::Saml => callback,
                     other => panic!("{other:?}"),
                 };
                 h.commands
@@ -275,5 +301,79 @@ async fn a_silent_gateway_times_out() {
     match ev {
         WorkerEvent::Terminated(t) => assert_eq!(t.code, Some(ErrorCode::TransportFailure)),
         other => panic!("{other:?}"),
+    }
+}
+
+/// Starts the mock IKE gateway once the sign-in is announced, for that sign-in's identifier.
+#[derive(Debug)]
+struct FakeSso(tokio::sync::mpsc::Sender<String>);
+
+impl fortino_ipsec::SsoGateway for FakeSso {
+    fn start<'a>(
+        &'a self,
+        _host: &'a fortino_config::Host,
+        port: u16,
+        uid: &'a str,
+        callback_port: u16,
+    ) -> fortino_ipsec::SsoFuture<'a> {
+        Box::pin(async move {
+            assert_eq!((port, callback_port), (1001, 8020));
+            assert!(uid.len() == 32 && uid.bytes().all(|b| b.is_ascii_hexdigit()));
+            self.0.send(uid.to_owned()).await.unwrap();
+            Ok("ab12".into())
+        })
+    }
+}
+
+/// Signs in with `query` as the browser's callback; the gateway expects [`TOKEN`].
+async fn single_sign_on(query: &str) -> (WorkerEvent, Vec<ChallengeKind>) {
+    // The gateway learns the identifier from the sign-in, so its port forwards to a mock made
+    // for that identifier.
+    let front = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let port = front.local_addr().unwrap().port();
+    let (tx, mut rx) = mpsc::channel(1);
+    tokio::spawn(async move {
+        let uid: String = rx.recv().await.unwrap();
+        let g = gateway_for(Some((uid, TOKEN.into()))).await;
+        let back = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        back.connect(("127.0.0.1", g.port)).await.unwrap();
+        let (mut a, mut b) = (vec![0; 4096], vec![0; 4096]);
+        let mut client = None;
+        loop {
+            tokio::select! {
+                r = front.recv_from(&mut a) => {
+                    let (n, from) = r.unwrap();
+                    client = Some(from);
+                    back.send(&a[..n]).await.unwrap();
+                }
+                r = back.recv(&mut b) => {
+                    front.send_to(&b[..r.unwrap()], client.unwrap()).await.unwrap();
+                }
+            }
+        }
+    });
+    let devices = MemoryDevices::default();
+    let mut sp = spec(true);
+    sp.saml_port = Some(1001);
+    let mut w = IpsecWorker::new(Arc::new(devices.clone()));
+    w.retransmits = vec![1, 1];
+    w.sso = Some(Arc::new(FakeSso(tx)));
+    let mut cfg = config(port, sp);
+    cfg.credential_mode = CredentialMode::Saml;
+    cfg.username = None;
+    let mut h = w.spawn(cfg);
+    answer_with(&mut h, PSK, "", query).await
+}
+
+#[tokio::test]
+async fn single_sign_on_before_ike() {
+    let (ev, asked) = single_sign_on("tokenid=0F1E2D3C&username=alice%40example.com").await;
+    assert_eq!(asked, [ChallengeKind::PresharedKey, ChallengeKind::Saml]);
+    assert!(matches!(ev, WorkerEvent::Up(_)), "{ev:?}");
+    for bad in ["tokenid=00", "username=alice"] {
+        match single_sign_on(bad).await.0 {
+            WorkerEvent::Terminated(t) => assert_eq!(t.code, Some(ErrorCode::AuthDenied)),
+            other => panic!("{other:?}"),
+        }
     }
 }

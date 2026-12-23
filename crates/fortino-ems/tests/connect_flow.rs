@@ -7,7 +7,7 @@ use std::net::Ipv4Addr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use fortino_config::{Endpoint, IpPolicy};
+use fortino_config::{CredentialMode, Endpoint, IpPolicy};
 use fortino_core::ErrorCode;
 use fortino_core::proto::ChallengeKind;
 use fortino_core::worker::{
@@ -133,6 +133,7 @@ async fn start_fc(
             ems: Some("ems.test:8013".parse().unwrap()),
         },
         username: Some("alice".into()),
+        credential_mode: CredentialMode::Password,
         trust_id: "test".into(),
         ip_policy: IpPolicy::SplitIpv4,
         ems: None,
@@ -561,6 +562,7 @@ async fn device_uid_reaches_a_gateway_that_asks_even_without_ems() {
             ems: None,
         },
         username: Some("alice".into()),
+        credential_mode: CredentialMode::Password,
         trust_id: "test".into(),
         ip_policy: IpPolicy::SplitIpv4,
         ems: None,
@@ -1238,6 +1240,7 @@ async fn connecting_with_another_uid_presents_nothing_and_says_why() {
         )]),
         wireguard: None,
         ipsec: None,
+        credential_mode: fortino_config::CredentialMode::Password,
     });
     match until_up_or_end(&mut r).await {
         WorkerEvent::Terminated(t) => {

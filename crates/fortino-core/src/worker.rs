@@ -9,7 +9,7 @@
 use std::net::Ipv4Addr;
 use std::time::Duration;
 
-use fortino_config::{Endpoint, IpPolicy};
+use fortino_config::{CredentialMode, Endpoint, IpPolicy};
 use fortino_platform::IpNet;
 use fortino_secret::Secret;
 use serde::{Deserialize, Serialize};
@@ -37,6 +37,8 @@ pub struct WorkerConfig {
     pub endpoint: Endpoint,
     /// Username if known; otherwise the worker asks for it.
     pub username: Option<String>,
+    /// How the user signs in.
+    pub credential_mode: CredentialMode,
     /// Trust configuration ID.
     pub trust_id: String,
     /// IP policy.
@@ -128,6 +130,11 @@ pub enum WorkerEvent {
         /// A one-time code prompt where an empty answer asks for a push notification instead
         /// (FortiToken Mobile).
         push: bool,
+        /// For [`ChallengeKind::Saml`] only: the local port the gateway redirects the browser to.
+        callback_port: Option<u16>,
+        /// For [`ChallengeKind::Saml`] on an IPsec profile only: the gateway's ticket for its
+        /// sign-in page.
+        ticket: Option<String>,
     },
     /// Tunnel interface is up with these settings. The daemon applies and verifies them.
     Up(TunnelConfig),
@@ -207,6 +214,11 @@ pub struct FakeWorkerConfig {
     /// The code prompt offers a push: an empty answer is approved after this many
     /// milliseconds, as a user approving it on the phone. `None`: no push offered.
     pub push_approval_ms: Option<u64>,
+    /// Single sign-on profiles: the callback port the fake gateway names.
+    pub saml_port: u16,
+    /// Single sign-on profiles: the only session id accepted. `None` accepts any well-formed
+    /// id.
+    pub saml_id: Option<String>,
 }
 
 impl Default for FakeWorkerConfig {
@@ -227,6 +239,8 @@ impl Default for FakeWorkerConfig {
             step_delay_ms: 50,
             fail: None,
             push_approval_ms: None,
+            saml_port: fortino_proto_sslvpn::saml::DEFAULT_CALLBACK_PORT,
+            saml_id: None,
         }
     }
 }
@@ -298,7 +312,7 @@ impl FakeRun {
     }
 
     async fn ask(&mut self, kind: ChallengeKind, prompt: &str) -> Result<Secret, Stop> {
-        self.ask_with(kind, prompt, false).await
+        self.ask_with(kind, prompt, false, None).await
     }
 
     async fn ask_with(
@@ -306,7 +320,9 @@ impl FakeRun {
         kind: ChallengeKind,
         prompt: &str,
         push: bool,
+        saml: Option<(u16, Option<String>)>,
     ) -> Result<Secret, Stop> {
+        let (callback_port, ticket) = saml.map_or((None, None), |(p, t)| (Some(p), t));
         self.next_challenge += 1;
         let id = format!("c{}", self.next_challenge);
         self.emit(WorkerEvent::Challenge {
@@ -314,6 +330,8 @@ impl FakeRun {
             kind,
             prompt: prompt.into(),
             push,
+            callback_port,
+            ticket,
         })
         .await?;
         loop {
@@ -365,36 +383,10 @@ impl FakeRun {
                 return Err(fail(ErrorCode::AuthDenied, "preshared key required"));
             }
         }
-        if cfg.username.is_none() {
-            let u = self.ask(ChallengeKind::Username, "Username").await?;
-            if u.is_empty() {
-                return Err(fail(ErrorCode::AuthDenied, "username required"));
-            }
-        }
-        let pw = self.ask(ChallengeKind::Password, "Password").await?;
-        self.step().await?;
-        let ok = match &s.password {
-            // The fake peer takes any WireGuard key.
-            _ if cfg.wireguard.is_some() => !pw.is_empty(),
-            Some(p) => pw.expose() == p,
-            None => !pw.is_empty(),
-        };
-        drop(pw);
-        if !ok {
-            return Err(fail(ErrorCode::AuthDenied, "credentials rejected"));
-        }
-        if let Some(expected) = s.otp.as_ref().filter(|_| cfg.wireguard.is_none()) {
-            let push = s.push_approval_ms;
-            let otp = self
-                .ask_with(ChallengeKind::Otp, "Token code", push.is_some())
-                .await?;
-            self.step().await?;
-            if let (Some(ms), true) = (push, otp.expose().is_empty()) {
-                // Waiting for the approval on the phone.
-                tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
-            } else if otp.expose() != expected {
-                return Err(fail(ErrorCode::AuthDenied, "token code rejected"));
-            }
+        if cfg.credential_mode == CredentialMode::Saml && cfg.wireguard.is_none() {
+            self.single_sign_on(s, cfg.ipsec.is_some()).await?;
+        } else {
+            self.password_login(s, &cfg).await?;
         }
         if s.fail == Some(FakeFailure::UnsupportedPolicy) {
             return Err(fail(
@@ -435,6 +427,71 @@ impl FakeRun {
             }
         }
     }
+
+    async fn password_login(
+        &mut self,
+        s: &FakeWorkerConfig,
+        cfg: &WorkerConfig,
+    ) -> Result<(), Stop> {
+        if cfg.username.is_none() {
+            let u = self.ask(ChallengeKind::Username, "Username").await?;
+            if u.is_empty() {
+                return Err(fail(ErrorCode::AuthDenied, "username required"));
+            }
+        }
+        let pw = self.ask(ChallengeKind::Password, "Password").await?;
+        self.step().await?;
+        let ok = match &s.password {
+            // The fake peer takes any WireGuard key.
+            _ if cfg.wireguard.is_some() => !pw.is_empty(),
+            Some(p) => pw.expose() == p,
+            None => !pw.is_empty(),
+        };
+        drop(pw);
+        if !ok {
+            return Err(fail(ErrorCode::AuthDenied, "credentials rejected"));
+        }
+        if let Some(expected) = s.otp.as_ref().filter(|_| cfg.wireguard.is_none()) {
+            let push = s.push_approval_ms;
+            let otp = self
+                .ask_with(ChallengeKind::Otp, "Token code", push.is_some(), None)
+                .await?;
+            self.step().await?;
+            if let (Some(ms), true) = (push, otp.expose().is_empty()) {
+                // Waiting for the approval on the phone.
+                tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+            } else if otp.expose() != expected {
+                return Err(fail(ErrorCode::AuthDenied, "token code rejected"));
+            }
+        }
+        Ok(())
+    }
+
+    async fn single_sign_on(&mut self, s: &FakeWorkerConfig, ipsec: bool) -> Result<(), Stop> {
+        let answer = self
+            .ask_with(
+                ChallengeKind::Saml,
+                "Single sign-on",
+                false,
+                Some((s.saml_port, ipsec.then(|| "fa4e".to_owned()))),
+            )
+            .await?;
+        self.step().await?;
+        let ok = if ipsec {
+            fortino_proto_sslvpn::saml::ike_token(answer.expose()).is_some()
+        } else {
+            fortino_proto_sslvpn::saml::session_id(answer.expose())
+                .is_some_and(|id| s.saml_id.as_deref().is_none_or(|want| id.as_str() == want))
+        };
+        drop(answer);
+        if !ok {
+            return Err(fail(
+                ErrorCode::AuthDenied,
+                "single sign-on session not accepted",
+            ));
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -451,6 +508,7 @@ mod tests {
                 ems: None,
             },
             username: username.map(Into::into),
+            credential_mode: CredentialMode::Password,
             trust_id: "system".into(),
             ip_policy: IpPolicy::SplitIpv4,
             ems: None,
@@ -526,6 +584,51 @@ mod tests {
         let (up, t) = until_end(&mut h).await;
         assert!(!up);
         assert_eq!(t.code, Some(ErrorCode::AuthDenied));
+    }
+
+    #[tokio::test]
+    async fn single_sign_on_asks_once_with_the_callback_port() {
+        let w = FakeWorker {
+            config: FakeWorkerConfig {
+                step_delay_ms: 1,
+                saml_port: 8021,
+                saml_id: Some("good-1".into()),
+                ..Default::default()
+            },
+        };
+        for (answer, connected) in [("id=good-1", true), ("id=other", false), ("x", false)] {
+            let mut c = cfg(None);
+            c.credential_mode = CredentialMode::Saml;
+            let mut h = w.spawn(c);
+            loop {
+                match h.events.recv().await.unwrap() {
+                    WorkerEvent::Challenge {
+                        id,
+                        kind,
+                        callback_port,
+                        ..
+                    } => {
+                        assert_eq!(kind, ChallengeKind::Saml);
+                        assert_eq!(callback_port, Some(8021));
+                        h.commands
+                            .send(WorkerCommand::Respond {
+                                challenge_id: id,
+                                value: answer.into(),
+                            })
+                            .await
+                            .unwrap();
+                        break;
+                    }
+                    WorkerEvent::Terminated(t) => panic!("terminated: {t:?}"),
+                    _ => {}
+                }
+            }
+            let (up, t) = until_end(&mut h).await;
+            assert_eq!(up, connected, "{answer}");
+            if !connected {
+                assert_eq!(t.code, Some(ErrorCode::AuthDenied));
+            }
+        }
     }
 
     #[tokio::test]

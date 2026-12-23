@@ -54,6 +54,21 @@ public enum DnsMode: String, Codable, CaseIterable, Identifiable {
     }
 }
 
+/// How the user signs in (`credentialMode`).
+public enum CredentialMode: String, CaseIterable, Identifiable {
+    /// Username and password, plus a one-time code if the gateway asks for one.
+    case password
+    /// Single sign-on (SAML) in the default browser.
+    case saml
+    public var id: String { rawValue }
+    public var label: String {
+        switch self {
+        case .password: return "Password"
+        case .saml: return "Single sign-on"
+        }
+    }
+}
+
 /// WireGuard settings of a profile, from its imported configuration. The private key is not
 /// here: it is in the login keychain, as the profile's saved password.
 public struct WireGuardSpec: Codable, Equatable {
@@ -83,6 +98,8 @@ public struct IpsecSpec: Codable, Equatable {
     public var espProposals: [EspProposal]
     public var pfsGroups: [String]?
     public var eap: Bool?
+    /// Port of the gateway's single sign-on pages; nil when it has none.
+    public var samlPort: Int?
     public var localId: String?
     public var peerId: String?
     public var remoteNetworks: [String]
@@ -129,6 +146,12 @@ public struct ProfileSpec: Codable, Equatable {
         self.debugEmsSysinfo = nil
         self.wireguard = nil
         self.ipsec = nil
+    }
+
+    /// `credentialMode` as a known method; an unknown one reads as password.
+    public var signIn: CredentialMode {
+        get { CredentialMode(rawValue: credentialMode) ?? .password }
+        set { credentialMode = newValue.rawValue }
     }
 }
 
@@ -179,7 +202,17 @@ public enum ChallengeKind: String, Codable {
     case password
     case otp
     case presharedKey = "preshared-key"
+    /// Single sign-on in the browser; see `SamlLogin`.
+    case saml
     public var isSecret: Bool { self != .username }
+}
+
+/// A single sign-on in the default browser. The app listens on 127.0.0.1:`callbackPort`, opens
+/// `url`, and answers the challenge with the query string of the request the gateway finally
+/// redirects the browser with (`/?id=…`).
+public struct SamlLogin: Codable, Equatable {
+    public var url: String
+    public var callbackPort: Int
 }
 
 public struct Challenge: Codable, Equatable {
@@ -190,6 +223,8 @@ public struct Challenge: Codable, Equatable {
     /// Absent from services that don't say.
     public var push: Bool?
     public var expiresInSecs: Int
+    /// Where to sign in, for a `.saml` challenge.
+    public var saml: SamlLogin?
 }
 
 public struct LastResult: Codable, Equatable {

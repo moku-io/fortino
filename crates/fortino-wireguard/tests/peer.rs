@@ -112,6 +112,7 @@ fn start(devices: &MemoryDevices, port: u16, wg: WireGuardSpec) -> WorkerHandle 
         debug_ems_sysinfo: Default::default(),
         wireguard: Some(wg),
         ipsec: None,
+        credential_mode: fortino_config::CredentialMode::Password,
     })
 }
 

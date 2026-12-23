@@ -62,6 +62,7 @@ final class AppModel: ObservableObject {
     private var client: DaemonClient?
     private var connecting = false
     private let challenges = ChallengePanelController()
+    private let samlSignIn = SamlSignInController()
     /// This app's build (`FortinoBuildID`, stamped by bundle.sh). Nil for development runs and
     /// with a development daemon (FORTINO_SOCKET), where there is nothing to compare.
     private let appBuild: String? = ProcessInfo.processInfo.environment["FORTINO_SOCKET"] == nil
@@ -78,6 +79,7 @@ final class AppModel: ObservableObject {
             ?? defaultSocketPath
         selectedProfileId = UserDefaults.standard.string(forKey: "selectedProfileId")
         challenges.model = self
+        samlSignIn.model = self
         Task { await self.connectLoop() }
     }
 
@@ -229,6 +231,9 @@ final class AppModel: ObservableObject {
         settlePendingPassword(s)
         settlePendingPsk(s)
         challenges.update(status: s)
+        // The single sign-on of an attempt started here starts on its own; one started
+        // elsewhere is only offered.
+        samlSignIn.update(status: s, ownAttempt: s.attemptId != nil && s.attemptId == ownAttempt)
         // Keepalives run while connected, so the EMS state moves on connect and disconnect.
         if changed && (s.state == .connected || s.state == .idle) {
             Task { await self.refreshEmsStatus() }
@@ -339,6 +344,9 @@ final class AppModel: ObservableObject {
                     profileId: cur.id, revision: cur.revision,
                     requestKey: UUID().uuidString, username: nil))
                 ownAttempt = r.attemptId
+                if let s = status, s.attemptId == r.attemptId {
+                    samlSignIn.update(status: s, ownAttempt: true)
+                }
             } catch {
                 report(error)
             }

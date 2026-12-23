@@ -137,6 +137,8 @@ impl Link {
             kind: ChallengeKind::Password,
             prompt: "WireGuard private key".into(),
             push: false,
+            callback_port: None,
+            ticket: None,
         })
         .await;
         loop {

@@ -416,6 +416,7 @@ struct Draft {
     var policy: IpPolicy = .splitIpv4
     var dns: DnsMode = .gateway
     var savePassword = false
+    var signIn: CredentialMode = .password
     /// Debug only: EMS SYSINFO overrides. See DebugOverridesBox.swift.
     var debugOverrides: [DebugKV] = []
 
@@ -433,6 +434,7 @@ struct Draft {
         policy = s.ipPolicy
         dns = s.dnsMode ?? .gateway
         savePassword = s.savePassword ?? false
+        signIn = s.signIn
         debugOverrides = debugOverrideRows(s.debugEmsSysinfo)
     }
 
@@ -443,7 +445,7 @@ struct Draft {
         if case let .error(m) = checkPort(port) { e["port"] = m }
         if case let .failure(err) = parseEms(ems) { e["ems"] = err.message }
         if case let .error(m) = checkRealm(realm) { e["realm"] = m }
-        if savePassword && !hasUsername { e["username"] = "Required while Save password is on." }
+        if savePassword && signIn == .password && !hasUsername { e["username"] = "Required while Save password is on." }
         if let m = debugOverridesError(debugOverrides) { e["debug"] = m }
         return e
     }
@@ -483,7 +485,9 @@ struct Draft {
         s.description = t(description)
         s.ipPolicy = policy
         s.dnsMode = dns == .gateway ? nil : dns
-        s.savePassword = savePassword ? true : nil
+        s.savePassword = savePassword && signIn == .password ? true : nil
+        // Keep a method this app doesn't know unless the user picked another one.
+        if s.signIn != signIn { s.signIn = signIn }
         s.debugEmsSysinfo = debugOverridesMap(debugOverrides)
         return s
     }
@@ -660,12 +664,17 @@ struct ProfileEditor: View {
         }
         Section {
             field("Name", text: $draft.name, key: "name", focus: .name, prompt: "Required")
-            if x.eap == true {
+            if x.samlPort != nil {
+                Picker("Sign in with", selection: $draft.signIn) {
+                    ForEach(CredentialMode.allCases) { Text($0.label).tag($0) }
+                }
+            }
+            if x.eap == true, draft.signIn == .password {
                 field("Username", text: $draft.username, key: "username", focus: .username,
                       prompt: draft.savePassword ? "Required" : "Asked when connecting")
             }
             TextField("Description", text: $draft.description, prompt: Text("Optional"))
-            if x.eap == true {
+            if x.eap == true, draft.signIn == .password {
                 Toggle("Save password in Keychain", isOn: $draft.savePassword)
                     .disabled(!draft.hasUsername && !draft.savePassword)
                     .help(draft.hasUsername || draft.savePassword
@@ -677,7 +686,9 @@ struct ProfileEditor: View {
         } header: {
             Text("Account")
         } footer: {
-            if x.eap != true {
+            if draft.signIn == .saml {
+                footnote("Fortino opens your default browser for your organization's sign-in page.")
+            } else if x.eap != true {
                 footnote("This connection signs in with the preshared key alone.")
             }
         }
@@ -759,23 +770,32 @@ struct ProfileEditor: View {
         }
         Section {
             field("Name", text: $draft.name, key: "name", focus: .name, prompt: "Required")
-            field("Username", text: $draft.username, key: "username", focus: .username,
-                  prompt: draft.savePassword ? "Required" : "Asked when connecting")
+            Picker("Sign in with", selection: $draft.signIn) {
+                ForEach(CredentialMode.allCases) { Text($0.label).tag($0) }
+            }
+            if draft.signIn == .password {
+                field("Username", text: $draft.username, key: "username", focus: .username,
+                      prompt: draft.savePassword ? "Required" : "Asked when connecting")
+            }
             TextField("Description", text: $draft.description, prompt: Text("Optional"))
-            // A password is saved for one account, so the toggle waits for the username. It
-            // stays usable while on, so clearing the username can be resolved either way.
-            Toggle("Save password in Keychain", isOn: $draft.savePassword)
-                .disabled(!draft.hasUsername && !draft.savePassword)
-                .help(draft.hasUsername || draft.savePassword
-                      ? "" : "Enter the username you sign in with first")
-            if let p = profile, p.spec.savePassword == true, draft.savePassword {
-                SavedPasswordRow(model: model, profile: p)
+            if draft.signIn == .password {
+                // A password is saved for one account, so the toggle waits for the username. It
+                // stays usable while on, so clearing the username can be resolved either way.
+                Toggle("Save password in Keychain", isOn: $draft.savePassword)
+                    .disabled(!draft.hasUsername && !draft.savePassword)
+                    .help(draft.hasUsername || draft.savePassword
+                          ? "" : "Enter the username you sign in with first")
+                if let p = profile, p.spec.savePassword == true, draft.savePassword {
+                    SavedPasswordRow(model: model, profile: p)
+                }
             }
         } header: {
             Text("Account")
         } footer: {
             Group {
-                if draft.savePassword {
+                if draft.signIn == .saml {
+                    Text("Fortino opens your default browser for your organization's sign-in page.")
+                } else if draft.savePassword {
                     Text("Saved in your login keychain after you connect, and filled in next time. One-time codes are always asked for. Turning this off removes the saved password.")
                 } else if !draft.hasUsername {
                     Text("To save the password, enter the username you sign in with.")

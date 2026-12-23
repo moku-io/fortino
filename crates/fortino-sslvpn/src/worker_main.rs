@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use crate::device::DeviceFactory;
 use crate::{NativeWorker, Trust};
-use fortino_config::{Endpoint, IpPolicy};
+use fortino_config::{CredentialMode, Endpoint, IpPolicy};
 use fortino_core::framing::{FrameReader, read_frame, write_frame};
 use fortino_core::worker::EmsIdentity;
 use fortino_core::worker::{WorkerCommand, WorkerConfig, WorkerEvent, WorkerFactory};
@@ -119,6 +119,7 @@ pub async fn run() -> io::Result<()> {
         fct_uid,
         wireguard,
         ipsec,
+        saml,
     } = &start
     else {
         return Err(io::Error::other("expected start"));
@@ -139,7 +140,14 @@ pub async fn run() -> io::Result<()> {
         let worker: Box<dyn WorkerFactory> = if wireguard.is_some() {
             Box::new(WireGuardWorker::new(devices()))
         } else if ipsec.is_some() {
-            Box::new(fortino_ipsec::IpsecWorker::new(devices()))
+            let mut w = fortino_ipsec::IpsecWorker::new(devices());
+            if *saml {
+                w.sso = Some(Arc::new(crate::ike_sso::HttpsSso {
+                    trust: trust_from(ca_file).map_err(|e| format!("trust: {e}"))?,
+                    identity: ClientIdentity::forticlient(hostname()),
+                }));
+            }
+            Box::new(w)
         } else {
             Box::new(NativeWorker {
                 trust: trust_from(ca_file).map_err(|e| format!("trust: {e}"))?,
@@ -154,6 +162,11 @@ pub async fn run() -> io::Result<()> {
                 attempt_id: attempt.clone(),
                 endpoint,
                 username: username.clone(),
+                credential_mode: if *saml {
+                    CredentialMode::Saml
+                } else {
+                    CredentialMode::Password
+                },
                 trust_id: String::new(),
                 ip_policy: IpPolicy::SplitIpv4,
                 ems: ems_identity(ems_serial.as_deref(), ems_tenant.as_deref()),
@@ -193,8 +206,8 @@ pub async fn run() -> io::Result<()> {
                 let a = attempt.clone();
                 let (msg, last) = match ev {
                     WorkerEvent::Stage(stage) => (WorkerMsg::Stage { v, attempt: a, seq, stage }, false),
-                    WorkerEvent::Challenge { id, kind, prompt, push } => {
-                        (WorkerMsg::Challenge { v, attempt: a, seq, id, kind, prompt, push }, false)
+                    WorkerEvent::Challenge { id, kind, prompt, push, callback_port, ticket } => {
+                        (WorkerMsg::Challenge { v, attempt: a, seq, id, kind, prompt, push, callback_port, ticket }, false)
                     }
                     WorkerEvent::Up(tc) => (
                         WorkerMsg::Up {

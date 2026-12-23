@@ -9,7 +9,7 @@ Fortino is still in development: the table shows **target** behaviour for Fortin
 | Password + token code | Yes (password live on one gateway; codes tested against the mock) | Yes | Yes (tokeninfo and HTML forms) | Yes |
 | Saved password | Per profile, in the login Keychain; never retried after a rejection | In the configuration file | Via scripts or a desktop integration | Yes |
 | FortiToken Mobile push | Planned | Yes | Not documented | Yes |
-| SAML | Planned | Yes (`--saml-login`, or openfortivpn-webview) | Not documented | Yes |
+| SAML | In development: sign-in in the default browser, from the app and the CLI (tested against the mock, and live on one gateway with the probe); a built-in sign-in window is planned | Yes (`--saml-login`, or openfortivpn-webview) | Not documented | Yes |
 | Client certificate | Planned | Yes | Yes | Yes |
 | Gateway certificate checks | Strict; fetches intermediates a gateway leaves out; after a warning, trusts one specific certificate per gateway (app) | Strict, or `--trusted-cert` pin | Strict, or `--servercert` pin | Prompt |
 | PPP tunnel | Supported by the native worker (no pppd) | Yes (pppd) | Yes (built-in PPP) | Yes |
@@ -24,7 +24,7 @@ Fortino is still in development: the table shows **target** behaviour for Fortin
 | IPv6 block during IPv4 tunnels | Yes (reject routes, not yet live-tested) | No | Via script | Yes |
 | Network rollback after crash | Yes (write-ahead journal) | Partial | Script-dependent | Yes |
 | WireGuard | Experimental: one peer, IPv4, imported from a `wg-quick` file | No | No | No |
-| IPsec IKEv2 | Experimental: preshared key, optional EAP-MSCHAPv2, imported from FortiClient | No | No | Yes |
+| IPsec IKEv2 | Experimental: preshared key, optional EAP-MSCHAPv2 or SAML, imported from FortiClient | No | No | Yes |
 | macOS app | Native SwiftUI menu bar | Third-party GUIs | OpenConnect-GUI | Yes |
 | Headless CLI | Yes (`fortino`) | Yes | Yes | Limited |
 | Security suite (AV, web filter, ZTNA…) | No (out of scope) | No | No | Paid editions |

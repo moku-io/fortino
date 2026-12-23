@@ -19,6 +19,8 @@ use crate::wireguard::Ipv4Cidr;
 
 /// Default IKE port.
 pub const DEFAULT_IKE_PORT: u16 = 500;
+/// Default port of a gateway's single sign-on pages for IPsec.
+pub const DEFAULT_SAML_PORT: u16 = 1001;
 /// Most proposals of each kind on one profile.
 pub const MAX_PROPOSALS: usize = 16;
 /// Most remote networks on one profile.
@@ -197,6 +199,9 @@ pub struct IpsecSpec {
     /// The user signs in with EAP (username and password) after the preshared key.
     #[serde(default, skip_serializing_if = "is_false")]
     pub eap: bool,
+    /// Port of the gateway's single sign-on pages (HTTPS), for profiles that sign in with SAML.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saml_port: Option<u16>,
     /// Identity this client presents; the user name when unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_id: Option<String>,
@@ -287,6 +292,9 @@ impl IpsecSpec {
                 }
             }
         }
+        if self.saml_port == Some(0) {
+            return Err(err("samlPort", "invalid_port"));
+        }
         if self.dpd_interval == Some(0) {
             self.dpd_interval = None;
         }
@@ -311,6 +319,7 @@ mod tests {
             esp_proposals: vec!["AES256GCM|NONE".parse().unwrap()],
             pfs_groups: vec![],
             eap: true,
+            saml_port: None,
             local_id: None,
             peer_id: Some(" ".into()),
             remote_networks: vec!["0.0.0.0/0".parse().unwrap()],

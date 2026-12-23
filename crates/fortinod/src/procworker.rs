@@ -16,6 +16,7 @@ use tokio::net::UnixStream;
 use tokio::process::{Child, Command};
 use tokio::sync::mpsc;
 
+use fortino_config::CredentialMode;
 use fortino_core::ErrorCode;
 use fortino_core::framing::{FrameReader, write_frame};
 use fortino_core::worker::{
@@ -317,6 +318,7 @@ impl ProcessWorker {
             fct_uid: cfg.fct_uid.clone(),
             wireguard: cfg.wireguard.clone().map(Box::new),
             ipsec: cfg.ipsec.clone().map(Box::new),
+            saml: cfg.credential_mode == CredentialMode::Saml,
         };
         if !send(&mut wr, &start).await {
             reap(&mut child, pgid, false).await;

@@ -24,8 +24,8 @@ Connects to your company's FortiGate. Then gets out of your way.
 
 - **FortiClient EMS registration, one per profile.** Each VPN profile has its own EMS. Switching organizations takes one click, with no unregister and re-register ritual.
 - **WireGuard too** (experimental). Import a `wg-quick` configuration and connect from the same menu; the private key stays in your Keychain.
-- **IPsec IKEv2 too** (experimental). FortiClient IPsec connections with a preshared key, optionally followed by a username and password (EAP-MSCHAPv2), import from the same FortiClient files. The key is typed once and kept in your Keychain; the gateway must prove it before your password is sent.
-- **Password + OTP**, strict TLS, and an in-app review for pinning a gateway certificate.
+- **IPsec IKEv2 too** (experimental). FortiClient IPsec connections with a preshared key, optionally followed by a username and password (EAP-MSCHAPv2) or a single sign-on in your browser, import from the same FortiClient files. The key is typed once and kept in your Keychain; the gateway must prove it before your password is sent.
+- **Password + OTP, or single sign-on (SAML) in your browser**, strict TLS, and an in-app review for pinning a gateway certificate.
 - **Split routes and per-domain split DNS**, a DNS choice for each profile, and an IPv6 leak block.
 - **Crash-safe networking.** Every route and DNS change goes into a journal first, so it gets rolled back even after a crash.
 - **A sleek native menu-bar app** (SwiftUI) **and a headless `fortino` CLI.**

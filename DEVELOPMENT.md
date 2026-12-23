@@ -14,7 +14,7 @@ How to run the daemon, CLI and desktop app on one Mac without root and without c
 | `crates/fortino-proto-ikev2` | Sans-IO IKEv2 and ESP: messages, payloads, key derivation, AES-GCM, MODP Diffie-Hellman, EAP-MSCHAPv2, the client's IKE SA and a mock responder for tests. |
 | `crates/fortino-ipsec` | Native IPsec worker: IKEv2 over UDP 500/4500, ESP in UDP and tun device. Runs in the same worker process as the SSL VPN one. |
 | `crates/fortino-wireguard` | Native WireGuard worker: handshake, UDP carrier and tun device. Runs in the same worker process as the SSL VPN one. |
-| `crates/fortino-core` | Control protocol types, framing, error and exit codes, the worker interface and the fake worker. |
+| `crates/fortino-core` | Control protocol types, framing, error and exit codes, the worker interface and the fake worker, and the local listener a single sign-on ends at. |
 | `crates/fortino-platform` | Network changes behind `NetPlatform`, with a write-ahead journal; the macOS controller. |
 | `crates/fortinod` | Daemon: socket server, peer authorization, session state machine, network controller. |
 | `crates/fortino-cli` | `fortino`. |
@@ -44,7 +44,25 @@ ca_dir = "target/dev"
 allow_unowned = true   # development only; production requires a root-owned executable
 ```
 
+To run the real worker without root against a gateway (the mock or a real one), point `[worker]` at `target/debug/fortino-sslvpn-worker` and add `memory_device = true`: the tunnel then comes up on an in-memory device, and with `fake_network = true` nothing on the host changes. The daemon refuses `memory_device` without `fake_network`. Put `sha256:<hex>` pin lines or a CA bundle for the gateway in `<ca_dir>/system.pem` for profiles with the default trust.
+
 Unix socket paths are limited to about 100 bytes, so keep `socket_path` short.
+
+### Single sign-on
+
+A profile created with `--auth saml` (or **Sign in with: Single sign-on** in the app) signs in through the default browser. The worker asks the daemon for a single sign-on with the port the gateway redirects to (`sso_port` from `/remote/info`, 8020 when absent). The client that started the connection listens on `127.0.0.1` at that port and opens the gateway's sign-in page. After the sign-in, the gateway redirects the browser to `http://127.0.0.1:<port>/?id=…`. The client answers with that query string, and the worker exchanges the id for the session. Neither the daemon nor the worker ever listens on a network port. The sign-in has 300 seconds (`saml_timeout_secs`).
+
+An IPsec gateway has its sign-in pages on a port of their own (`samlPort`, `ike_saml_port` in FortiClient files, 1001 by default). After the preshared key prompt and before IKE, the worker posts an identifier it made up and the callback port to `/saml_login`; the answer names the page to open, `/saml?<ticket>`. The browser ends on `http://127.0.0.1:8020/?tokenid=…&username=…`. The identifier is then the EAP identity (and the IKE identity when the profile sets none) and the token the EAP password. The daemon builds the page's address from the profile; only the ticket comes from the worker. The first request has been seen to work on a real gateway; the rest has only run against the mock.
+
+The fake worker signs in this way for single sign-on profiles and accepts any well-formed id (`[fake] saml_port`, `saml_id`). For a person at a browser, the mock gateway plays the identity provider too:
+
+```sh
+cargo run -p fortino-mock -- fortigate fixtures/mock/saml.yaml --bind 127.0.0.1:10443
+fortino profile add mock-sso --host localhost --port 10443 --auth saml
+fortino connect mock-sso
+```
+
+The browser warns about the mock's self-signed certificate. The mock's sign-in page has one button.
 
 ## CLI
 
@@ -59,6 +77,8 @@ fortino profile edit demo-vpn --save-password             # save the password af
 fortino password save demo-vpn                            # or save it now (prompts; --stdin reads a line)
 fortino password status demo-vpn                          # saved or not, for which account; never the password
 fortino password forget demo-vpn                          # remove it; --no-save-password also stops saving
+fortino profile add sso-vpn --host vpn.example.org --auth saml    # single sign-on in the browser
+fortino connect sso-vpn --no-browser                      # print the sign-in page instead of opening it
 fortino status --watch --json
 fortino disconnect
 fortino profile import export.xml --dry-run
@@ -82,11 +102,13 @@ Saved passwords live in the user's login Keychain, written and read only by `for
 
 A WireGuard profile is a profile with a `wireguard` section (`crates/fortino-config/src/wireguard.rs`): the peer's key, the tunnel address, the allowed IPs and the DNS settings, nothing secret. Its saved password is the private key in base64, followed by a space and the preshared key if there is one; its username is this device's public key, and the item names the peer's key instead of a gateway address, so the peer can move without losing the key. The worker asks for the key with an ordinary password prompt, checks that it belongs to the profile, and reports `Up` only after a completed handshake. A peer stays silent to a key it doesn't know, so that is a transport failure, not a rejected password. The allowed IPs decide the routes and which packets are accepted; `0.0.0.0/0` is a full tunnel. The protocol engine is `boringtun`, without its device and socket code. Not supported: several peers, IPv6, DNS servers for every name, and changing network settings while connected.
 
-An IPsec profile is a profile with an `ipsec` section (`crates/fortino-config/src/ipsec.rs`): proposals, groups, identities, networks, liveness interval and lifetimes, nothing secret. The FortiClient importer (`ipsec_import.rs`) takes IKEv2 connections with a preshared key and mode-config; others are listed with a reason. FortiClient encrypts the stored key and account, so neither is imported. The worker asks for the user name (when EAP needs it and the profile has none), then the key (`preshared-key` prompt), runs IKE_SA_INIT on port 500 and moves to 4500 with NAT-T framing (a non-standard port carries everything framed). The gateway's AUTH payload proves the key before the password prompt appears, so a wrong key never sends the password; with EAP both sides then prove the EAP master session key. `fortino` saves a typed key once the gateway proved it, under `org.fortino.vpn.<profile ID>.psk`, account `preshared-key`, for `ipsec:host:port`, independent of Save password; a saved key refused before anything else was asked is marked and not sent again. ESP is always carried in UDP (the worker sends a NAT detection hash that matches no address, so the gateway encapsulates): a tun device cannot receive bare ESP. The child SA is rekeyed at nine tenths of its lifetime, with PFS when the profile has groups; a gateway-initiated child rekey is answered; a rekey of the IKE SA itself is refused, so a gateway ends the session at the end of its phase-1 lifetime. Not supported: IKEv1, certificates, SAML, IKE fragmentation, IPv6 inside the tunnel, MOBIKE.
+An IPsec profile is a profile with an `ipsec` section (`crates/fortino-config/src/ipsec.rs`): proposals, groups, identities, networks, liveness interval and lifetimes, nothing secret. The FortiClient importer (`ipsec_import.rs`) takes IKEv2 connections with a preshared key and mode-config; others are listed with a reason. FortiClient encrypts the stored key and account, so neither is imported. The worker asks for the user name (when EAP needs it and the profile has none), then the key (`preshared-key` prompt), runs IKE_SA_INIT on port 500 and moves to 4500 with NAT-T framing (a non-standard port carries everything framed). The gateway's AUTH payload proves the key before the password prompt appears, so a wrong key never sends the password; with EAP both sides then prove the EAP master session key. `fortino` saves a typed key once the gateway proved it, under `org.fortino.vpn.<profile ID>.psk`, account `preshared-key`, for `ipsec:host:port`, independent of Save password; a saved key refused before anything else was asked is marked and not sent again. ESP is always carried in UDP (the worker sends a NAT detection hash that matches no address, so the gateway encapsulates): a tun device cannot receive bare ESP. The child SA is rekeyed at nine tenths of its lifetime, with PFS when the profile has groups; a gateway-initiated child rekey is answered; a rekey of the IKE SA itself is refused, so a gateway ends the session at the end of its phase-1 lifetime. Not supported: IKEv1, certificates, IKE fragmentation, IPv6 inside the tunnel, MOBIKE.
 
 Some EMS servers accept a registration only with a connection key from the administrator. When an EMS refuses one, `ems.status` reports why (`refusal`, with `key: true` when the key is missing or wrong) until a registration succeeds or the key changes, and EMS Setup offers **Enter Connection Key…**. `ems.setKey` saves the key for a server that is configured or approved on this Mac, in the daemon's registration store (`<state_dir>/ems/keys`, root-only, mode 0600). The daemon sends it in REGISTER and never returns or logs it; `ems.status` only says whether one is saved (`key`). A `key_file` in the daemon configuration takes precedence. A saved key lasts while a profile names its server: when a profile change leaves no profile (of any user) using it, the daemon removes it.
 
 Deleting the last profile that uses an EMS asks whether to leave it too (**Delete and Leave EMS** or **Delete Profile Only**). `ems.leave` refuses while any profile still names the server. It asks the EMS to remove the device record (never one FortiClient's agent uses), then forgets the registration, the key and the approval marker even when the EMS can't be reached; a server listed in the daemon configuration stays configured. `ems.deregister` removes only the registration, while profiles still use the server: it asks the EMS to delete the device record under the UID the EMS knows it by, and forgets the local record only once the EMS has. It refuses (`busy`) while a connection using that EMS is up, whose check-ins would register again. EMS Setup offers it as **Remove Registration…** whenever Fortino holds its own registration (disabled while quarantined or connected), and as the first way out of `other-uid` (a registration made under another endpoint UID than the profile now presents, after its debug `UID` parameter changed).
+
+For a single sign-on, `fortino connect` listens on `127.0.0.1` for the browser's final redirect and opens the sign-in page. When the browser runs on another machine or the port is taken, paste the address the browser ends on (`http://127.0.0.1:8020/?id=…`) at the prompt instead. Without the port and without a terminal it cancels with interaction-required.
 
 Exit codes: 0 success, 2 invalid input or profile, 3 busy or stale revision, 4 authentication or required input, 5 trust failure, 6 network/backend failure, 7 service unavailable or permission denied, 8 unsupported policy, 9 cancellation. With `--json`, errors are printed as `{"v":1,"error":{"code":…}}`.
 
@@ -101,7 +123,7 @@ apps/macos/scripts/bundle.sh            # unsigned Fortino.app, fortino CLI in C
 swift run --package-path apps/macos FortinoKitSelfTest
 ```
 
-The app parses XML imports by running `fortino --json profile import … --dry-run` in the user's own process, so there is a single importer. `FORTINO_DEBUG_OPEN=profiles,menu-preview,import,ems-setup` opens those windows at launch. `FORTINO_DEBUG_SERVICE_UPDATE=after-disconnect` shows the service-update notice without a second build, for layout checks.
+The app parses XML imports by running `fortino --json profile import … --dry-run` in the user's own process, so there is a single importer. `FORTINO_DEBUG_OPEN=profiles,menu-preview,import,ems-setup` opens those windows at launch. `FORTINO_DEBUG_SERVICE_UPDATE=after-disconnect` shows the service-update notice without a second build, for layout checks. With it set, the distributed notification `org.fortino.debug.front` takes a window title to bring forward, `menu` to open the menu-bar panel, `close` to close the windows, or `connect` to connect the selected profile.
 
 ## Tests
 
@@ -121,7 +143,7 @@ The IPv6 block is a pair of reject routes (`::/1` and `8000::/1` to `::1`), not 
 
 ### Against a real gateway
 
-`fortino-sslvpn-probe` runs the native worker in-process with an in-memory tun device, so it needs no root and changes nothing on the host. It reads a credentials file kept outside the repository (`gateway`, `username`, `password`, optional `otp`, `pin` and a test URL inside the VPN) and never prints secrets. `fortino-sslvpn-probe CREDS --info` sends only the unauthenticated `/remote/info` request. Only use gateways and EMS servers you are authorised to test; registering with an EMS creates a device record.
+`fortino-sslvpn-probe` runs the native worker in-process with an in-memory tun device, so it needs no root and changes nothing on the host. It reads a credentials file kept outside the repository (`gateway`, `username`, `password`, optional `otp`, `pin` and a test URL inside the VPN) and never prints secrets. `fortino-sslvpn-probe CREDS --info` sends only the unauthenticated `/remote/info` request and shows the single sign-on redirect port. With `--saml` (or `auth: saml` in the file) the probe signs in through the browser instead: no username or password is needed, and it listens on `127.0.0.1` for the redirect. Only use gateways and EMS servers you are authorised to test; registering with an EMS creates a device record.
 
 ## Installer
 
