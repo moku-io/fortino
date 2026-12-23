@@ -2,8 +2,9 @@
 // latest GitHub release; each DMG it names carries an EdDSA signature checked against
 // SUPublicEDKey before anything is installed. Sparkle shows the standard dialog with the release
 // notes and Install Update / Remind Me Later / Skip This Version, replaces the app and relaunches
-// it. The VPN service then follows through the build-ID check in AppModel (ServiceUpdate); a
-// connected VPN stays up while the app relaunches.
+// it. With automatic checks on, the app also checks at launch. The VPN service then follows
+// through the build-ID check in AppModel (ServiceUpdate); a connected VPN stays up while the app
+// relaunches.
 
 import AppKit
 import Combine
@@ -53,6 +54,10 @@ final class AppUpdater: NSObject, ObservableObject {
             .sink { [weak self] in self?.lastUpdateCheckDate = $0 }
             .store(in: &observers)
         c.startUpdater()
+        // Check at every launch too, not only once a day; an update found opens Sparkle's window.
+        if c.updater.automaticallyChecksForUpdates {
+            c.updater.checkForUpdatesInBackground()
+        }
     }
 
     /// Checks now and shows the result, or brings back an update found earlier.
@@ -86,14 +91,14 @@ private final class SparkleDelegate: NSObject, SPUUpdaterDelegate, SPUStandardUs
         ProcessInfo.processInfo.environment["FORTINO_UPDATE_FEED"]
     }
 
-    // A menu-bar app has no window in front when a scheduled check finds an update. Sparkle shows
-    // its window only when the app is already in focus; otherwise the menu-bar panel offers it.
+    // A scheduled check (at launch or daily) that finds an update brings the app forward and shows
+    // Sparkle's window with the release notes.
     var supportsGentleScheduledUpdateReminders: Bool { true }
 
     func standardUserDriverShouldHandleShowingScheduledUpdate(
         _ update: SUAppcastItem, andInImmediateFocus immediateFocus: Bool
     ) -> Bool {
-        immediateFocus
+        true
     }
 
     func standardUserDriverWillHandleShowingUpdate(

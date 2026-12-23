@@ -9,6 +9,10 @@ What changed in each release of Fortino. Each section is also the release's note
 - **IPsec IKEv2 (experimental).** FortiClient IPsec VPN connections now import along with the SSL VPN ones (**File → Import Profiles…** or `fortino profile import`). Supported: IKEv2 with a preshared key, with or without a username and password (EAP-MSCHAPv2) or a single sign-on (SAML) in the browser, an address and DNS from the gateway, AES-GCM with MODP groups 14 to 16, NAT traversal, liveness checks and rekeying. FortiClient keeps the preshared key encrypted, so it isn't imported: you type it at the first connection and it is saved in your login keychain once the gateway proves it knows the same key, before your password is sent (`fortino psk status`, `psk save`, `psk forget`). Not supported yet: IKEv1, certificates, IKE fragmentation and the gateway rekeying the IKE SA itself; such connections are listed as not importable.
 - **The IPv6 block no longer depends on the macOS firewall.** Connecting failed with "pf's main ruleset doesn't evaluate Apple's anchors" when other software, such as FortiClient's ZTNA agent, had replaced the firewall rules. Fortino now rejects IPv6 with routes instead. IPv6 on your local network keeps working while connected.
 
+## 0.8.8
+
+- **Update checks.** Fortino checks for updates at launch as well as once a day, and shows the update window with the release notes when a new version is available. Settings → General turns automatic checks off.
+
 ## 0.8.7
 
 - **EMS troubleshooting.** At the debug log level, each EMS request shows the address and hardware address actually reported, and the address that reached the EMS; the EMS's registration status is shown in full.
